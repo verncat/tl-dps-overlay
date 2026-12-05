@@ -28,9 +28,9 @@ add_library(decoder
 target_include_directories(decoder PUBLIC src)
 target_link_libraries(decoder PUBLIC packet)
 
-add_executable(tl-dps-overlay WIN32 src/main.cpp src/overlay.cpp src/firewall.cpp src/npcap.cpp src/history.cpp src/history_window.cpp resources/resources.rc)
+add_executable(tl-dps-overlay WIN32 src/main.cpp src/overlay.cpp src/firewall.cpp src/npcap.cpp src/history.cpp src/history_window.cpp src/site_sync.cpp resources/resources.rc)
 target_include_directories(tl-dps-overlay PRIVATE resources)
-target_link_libraries(tl-dps-overlay PRIVATE packet decoder ws2_32 iphlpapi user32 gdi32 gdiplus shell32 ole32 oleaut32 comctl32 comdlg32 advapi32 dwmapi)
+target_link_libraries(tl-dps-overlay PRIVATE packet decoder ws2_32 iphlpapi user32 gdi32 gdiplus shell32 ole32 oleaut32 comctl32 comdlg32 advapi32 dwmapi winhttp)
 
 target_link_options(tl-dps-overlay PRIVATE "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'" ${TL_WINDOWS_VISUAL_STYLES})
 
@@ -56,8 +56,8 @@ if(TL_BUILD_TESTS)
 	target_link_libraries(decoder-party-events PRIVATE decoder)
 	add_test(NAME decoder-party-events COMMAND decoder-party-events)
 
-	add_executable(history-window-smoke tests/history_window_smoke.cpp src/overlay.cpp src/history.cpp src/history_window.cpp resources/resources.rc)
+	add_executable(history-window-smoke tests/history_window_smoke.cpp src/overlay.cpp src/history.cpp src/history_window.cpp src/site_sync.cpp resources/resources.rc)
 	target_include_directories(history-window-smoke PRIVATE resources)
-	target_link_libraries(history-window-smoke PRIVATE decoder user32 gdi32 gdiplus ole32 comctl32 comdlg32 advapi32 dwmapi)
+	target_link_libraries(history-window-smoke PRIVATE decoder user32 gdi32 gdiplus ole32 comctl32 comdlg32 advapi32 dwmapi winhttp)
 	target_link_options(history-window-smoke PRIVATE ${TL_WINDOWS_VISUAL_STYLES})
 endif()

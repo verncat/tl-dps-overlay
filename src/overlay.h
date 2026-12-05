@@ -98,6 +98,7 @@ private:
 	void finish_splitter_drag();
 	void update_window_drag(POINT screen_point) noexcept;
 	void finish_window_drag();
+	void show_sort_menu(HWND hwnd, POINT screen_point);
 	bool copy_screenshot();
 	bool prepare_render_target(int width, int height);
 	void release_render_target();
@@ -128,6 +129,9 @@ private:
 	std::thread window_thread;
 	bool pinned = false;				 // unlocked by default; restored from settings in run()
 	bool include_periodic_damage = true; // presentation only, owned by the window thread
+	enum class PlayerSort { Damage, Dps, Healing, Nickname };
+	PlayerSort player_sort = PlayerSort::Damage;
+	bool player_sort_ascending = false;
 	double close_after = 0.0;			 // window-thread deadline for the close button's feedback
 	bool rendering = false;
 	int minimum_width = 0;

@@ -824,9 +824,9 @@ public:
 			return last_error.empty();
 		}
 
+		const auto &[snapshot, reason] = *archived;
 		try
 		{
-			const auto &[snapshot, reason] = *archived;
 			dps::HistoryCombat combat;
 			combat.started_at = epoch_ms + static_cast<std::int64_t>(snapshot.first_hit * 1000.0);
 			combat.ended_at = epoch_ms + static_cast<std::int64_t>(snapshot.last_hit * 1000.0);
@@ -835,9 +835,12 @@ public:
 			for (const auto &[key, row] : snapshot.participants)
 			{
 				const auto name = snapshot.names.find(key.char_id);
-				combat.participants.push_back({key.char_id ? "char:" + std::to_string(key.char_id) : "entity:" + std::to_string(key.entity_id),
+				const auto equipped = snapshot.weapons.find(key);
+				const auto weapons = equipped == snapshot.weapons.end() ? dps::WeaponPair{} : equipped->second;
+				combat.participants.push_back({participant_id(key),
 					name == snapshot.names.end() ? "#" + std::to_string(key.char_id ? key.char_id : key.entity_id) : name->second,
-					row.damage - row.periodic_damage, row.periodic_damage, row.healing, static_cast<std::int64_t>(row.active_seconds * 1000.0)});
+					row.damage - row.periodic_damage, row.periodic_damage, row.healing, static_cast<std::int64_t>(row.active_seconds * 1000.0),
+					weapons.first, weapons.second});
 			}
 
 			if (!store)
@@ -864,13 +867,19 @@ public:
 			for (auto &[position, row] : buckets)
 			{
 				const auto &key = position.first;
-				row.participant_id = key.char_id ? "char:" + std::to_string(key.char_id) : "entity:" + std::to_string(key.entity_id);
+				row.participant_id = participant_id(key);
 				timeline.push_back(std::move(row));
 			}
-			store->save(combat, timeline);
+			std::vector<dps::HistoryQFailure> failures;
+			failures.reserve(snapshot.q_failures.size());
+			for (const auto &event : snapshot.q_failures) failures.push_back(history_failure(event));
+			store->save(combat, timeline, failures);
 			last_error.clear();
 		} catch (const std::exception &error)
 		{
+			// The transaction rolled back; the failed archive has no durable ID.
+			// Preserve its Q in the journal without guessing a different battle.
+			for (const auto &failure : snapshot.q_failures) queue_failure(failure);
 			last_error = std::string("Не удалось записать бой в историю: ") + error.what();
 			OutputDebugStringA(last_error.c_str());
 		}
@@ -889,8 +898,26 @@ private:
 	std::string last_error, log_error;
 	std::uint64_t capture_generation = 0;
 	std::vector<dps::HistoryRosterSnapshot> pending_rosters;
+	std::vector<dps::HistoryGuildSnapshot> pending_guild;
 	std::vector<dps::HistoryQFailure> pending_failures;
 	Clock::time_point retry_logs_after{};
+
+	std::string participant_id(const dps::CasterKey &key) const
+	{
+		if (key.char_id) return "char:" + std::to_string(key.char_id);
+		return "entity:" + std::to_string(key.entity_id) + "@" + std::to_string(epoch_ms) + ":" + std::to_string(capture_generation);
+	}
+
+	dps::HistoryQFailure history_failure(const dps::Decoder::QFailure &event) const
+	{
+		return {epoch_ms + static_cast<std::int64_t>(event.seconds * 1000.0), participant_id(event.defender), event.name,
+			event.attack_skill_id, event.attack_entity_id, event.attack_cast_id, event.weapons.first, event.weapons.second};
+	}
+
+	void queue_failure(const dps::Decoder::QFailure &event)
+	{
+		if (pending_failures.size() < 4096) pending_failures.push_back(history_failure(event));
+	}
 
 	void collect_logs(dps::Decoder &decoder)
 	{
@@ -901,19 +928,22 @@ private:
 			dps::HistoryRosterSnapshot row{0, timestamp(snapshot.seconds), {}};
 			for (const auto &player : snapshot.members)
 				row.members.push_back({"char:" + std::to_string(player.char_id), player.name,
-					player.entity_id ? std::to_string(player.entity_id) : std::string{}});
+					player.entity_id ? std::to_string(player.entity_id) : std::string{}, player.weapons.first, player.weapons.second});
 			pending_rosters.push_back(std::move(row));
 		}
-		for (const auto &failure : decoder.takeQFailures())
+		for (const auto &failure : decoder.takeQFailures()) queue_failure(failure);
+		for (auto &snapshot : decoder.takeGuildSnapshots())
 		{
-			if (pending_failures.size() >= 4096) break;
-			const auto &key = failure.defender;
-			const auto id = key.char_id ? "char:" + std::to_string(key.char_id) : "entity:" + std::to_string(key.entity_id) +
-				"@" + std::to_string(epoch_ms) + ":" + std::to_string(capture_generation);
-			pending_failures.push_back({timestamp(failure.seconds), id, failure.name,
-				failure.attack_skill_id, failure.attack_entity_id, failure.attack_cast_id});
+			dps::HistoryGuildSnapshot row{0, timestamp(snapshot.seconds), {}};
+			row.members.reserve(snapshot.members.size());
+			for (auto &member : snapshot.members)
+				row.members.push_back({"char:" + std::to_string(member.char_id), std::move(member.name),
+					member.contribution, member.activity_points, member.online, member.last_activity_ms, member.weapons.first, member.weapons.second});
+			// With a prolonged write failure, keep the newest snapshots available.
+			if (pending_guild.size() >= 128) pending_guild.erase(pending_guild.begin());
+			pending_guild.push_back(std::move(row));
 		}
-		if (pending_rosters.empty() && pending_failures.empty()) return;
+		if (pending_rosters.empty() && pending_failures.empty() && pending_guild.empty()) return;
 		const auto now = Clock::now();
 		if (now < retry_logs_after) return;
 		try
@@ -922,10 +952,12 @@ private:
 			store->saveLogs(pending_rosters, pending_failures);
 			pending_rosters.clear();
 			pending_failures.clear();
+			store->saveGuild(pending_guild);
+			pending_guild.clear();
 			log_error.clear();
 		} catch (const std::exception &error)
 		{
-			log_error = std::string("Не удалось записать состав или провал Q: ") + error.what();
+			log_error = std::string("Не удалось записать журнал группы, гильдии или Q: ") + error.what();
 			OutputDebugStringA(log_error.c_str());
 			retry_logs_after = Clock::now() + std::chrono::seconds(2);
 		}

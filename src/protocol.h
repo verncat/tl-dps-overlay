@@ -33,6 +33,7 @@ inline constexpr std::uint16_t LOGIN_ENTITY_TAG = 0x6f78;
 inline constexpr std::uint16_t NAME_TAG = 0x7870;
 inline constexpr std::uint16_t ROSTER_TAG = 0x787f;
 inline constexpr std::uint16_t PARTY_LIST_TAG = 0x787d; // repeated profiles at 1 -> 5 -> 1
+inline constexpr std::uint16_t GUILD_LIST_TAG = 0x7422; // repeated roster rows in root field 2
 inline constexpr std::uint16_t ROSTER_UPDATE_TAG = 0x787e;
 
 // secondary source of combat IDs from visible effects

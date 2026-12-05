@@ -1,4 +1,21 @@
+#pragma code_page(65001)
+#include <windows.h>
 #include "resource.h"
+
+IDD_SITE_SYNC DIALOGEX 0, 0, 300, 137
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Сайт — подключение"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "HTTPS-адрес сайта (без пути)", -1, 10, 9, 280, 10
+    EDITTEXT IDC_SITE_ORIGIN, 10, 21, 280, 14, ES_AUTOHSCROLL
+    LTEXT "Персональный токен (не передавайте другим)", -1, 10, 42, 280, 10
+    EDITTEXT IDC_SITE_TOKEN, 10, 54, 280, 14, ES_AUTOHSCROLL | ES_PASSWORD
+    LTEXT "", IDC_SITE_STATUS, 10, 76, 280, 31
+    DEFPUSHBUTTON "Проверить и сохранить", IDC_SITE_CHECK, 10, 115, 108, 14
+    PUSHBUTTON "Забыть токен", IDC_SITE_FORGET, 124, 115, 79, 14
+    PUSHBUTTON "Закрыть", IDCANCEL, 206, 115, 84, 14
+END
 
 IDR_FONT RCDATA "DroidSansMono.ttf"
 

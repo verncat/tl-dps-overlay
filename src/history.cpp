@@ -1,12 +1,16 @@
 #include "history.h"
+#include "history_weapons.h"
+#include "protocol.h"
 
 #include <windows.h>
 
+#include <array>
 #include <charconv>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 
 namespace dps
@@ -17,6 +21,7 @@ struct sqlite3;
 struct sqlite3_stmt;
 
 constexpr int SQL_OK = 0;
+constexpr int SQL_ROW = 100;
 constexpr int SQL_DONE = 101;
 constexpr int BUSY_TIMEOUT_MS = 5000;
 constexpr auto INTEGER_MAX = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)());
@@ -260,6 +265,20 @@ CREATE TABLE IF NOT EXISTS party_members (
  entity_id TEXT NOT NULL,
  PRIMARY KEY (snapshot_id, position)
 );
+CREATE TABLE IF NOT EXISTS guild_snapshots (
+ id INTEGER PRIMARY KEY,
+ recorded_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS guild_members (
+ snapshot_id INTEGER NOT NULL REFERENCES guild_snapshots(id) ON DELETE CASCADE,
+ participant_id TEXT NOT NULL,
+ name TEXT NOT NULL,
+ contribution INTEGER NOT NULL CHECK(contribution >= 0),
+ activity_points INTEGER NOT NULL CHECK(activity_points >= 0),
+ online INTEGER NOT NULL CHECK(online IN (0,1)),
+ last_activity_ms INTEGER NOT NULL CHECK(last_activity_ms >= 0),
+ PRIMARY KEY (snapshot_id, participant_id)
+);
 CREATE TABLE IF NOT EXISTS q_failures (
  id INTEGER PRIMARY KEY,
  occurred_at INTEGER NOT NULL,
@@ -270,6 +289,33 @@ CREATE TABLE IF NOT EXISTS q_failures (
  attack_cast_id TEXT NOT NULL
 );
 )sql";
+}
+
+namespace
+{
+constexpr const char *weapon_tables[] = {"participants", "party_members", "guild_members", "q_failures"};
+
+bool has_column(const SQLite &api, sqlite3 *db, const char *table, const char *column)
+{
+	Statement query(api, db, "SELECT 1 FROM pragma_table_info(?) WHERE name=?");
+	query.bind(1, std::string(table));
+	query.bind(2, std::string(column));
+	const auto result = api.step(query.get());
+	if (result == SQL_ROW) return true;
+	if (result == SQL_DONE) return false;
+	api.fail(db, "Checking history weapon columns", result);
+}
+
+std::string with_weapons(const SQLite &api, sqlite3 *db, std::string sql, const char *table, const char *prefix)
+{
+	// The history window can open a legacy database before the writer starts.
+	const auto col = [&](const char *name) -> std::string {
+		return has_column(api, db, table, name) ? std::string(prefix) + name : "0";
+	};
+	constexpr std::string_view marker = "@weapons@";
+	sql.replace(sql.find(marker), marker.size(), col("first_weapon") + "," + col("second_weapon"));
+	return sql;
+}
 }
 
 struct HistoryStore::Impl
@@ -301,9 +347,48 @@ struct HistoryStore::Impl
 		api.check(db.get(), "Enabling history foreign keys", api.exec(db.get(), "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr));
 		Transaction transaction(api, db.get());
 		api.check(db.get(), "Initializing history schema", api.exec(db.get(), SCHEMA, nullptr, nullptr, nullptr));
+		for (const auto *table : weapon_tables)
+		{
+			for (const auto *column : {"first_weapon", "second_weapon"})
+			{
+				if (has_column(api, db.get(), table, column)) continue;
+				const auto sql = std::string("ALTER TABLE ") + table + " ADD COLUMN " + column +
+					" INTEGER NOT NULL DEFAULT 0 CHECK(" + column + " BETWEEN 0 AND " + std::to_string(MAX_WEAPON_ID) + ")";
+				api.check(db.get(), "Adding history weapon columns", api.exec(db.get(), sql.c_str(), nullptr, nullptr, nullptr));
+			}
+		}
+		if (!has_column(api, db.get(), "q_failures", "battle_id"))
+			api.check(db.get(), "Adding Q battle link", api.exec(db.get(),
+				"ALTER TABLE q_failures ADD COLUMN battle_id INTEGER REFERENCES combats(id) ON DELETE SET NULL", nullptr, nullptr, nullptr));
+		api.check(db.get(), "Indexing Q battle links", api.exec(db.get(),
+			"CREATE INDEX IF NOT EXISTS q_failures_battle ON q_failures(battle_id) WHERE battle_id IS NOT NULL", nullptr, nullptr, nullptr));
 		transaction.commit();
 	}
 };
+
+std::string historyWeaponPairUtf8(std::uint8_t first, std::uint8_t second)
+{
+	constexpr std::array<std::string_view, MAX_WEAPON_ID + 1> names{
+		"—", "Кинжалы", "Меч и щит", "Двуручный меч", "Посох", "Длинный лук", "Арбалет", "Жезл", "Копьё", "Сфера"};
+	if (first > MAX_WEAPON_ID) first = 0;
+	if (second > MAX_WEAPON_ID) second = 0;
+	if (!first && !second) return std::string(names[0]);
+	std::string pair(names[first]);
+	pair += " + ";
+	pair += names[second];
+	return pair;
+}
+
+std::wstring historyWeaponPair(std::uint8_t first, std::uint8_t second)
+{
+	const auto text = historyWeaponPairUtf8(first, second);
+	const auto utf8_size = static_cast<int>(text.size());
+	const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), utf8_size, nullptr, 0);
+	if (size <= 0) return L"—";
+	std::wstring result(static_cast<std::size_t>(size), L'\0');
+	if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), utf8_size, result.data(), size)) return L"—";
+	return result;
+}
 
 std::filesystem::path historyPath()
 {
@@ -312,7 +397,6 @@ std::filesystem::path historyPath()
 
 namespace
 {
-constexpr int SQL_ROW = 100;
 constexpr int SQL_INTEGER = 1;
 constexpr int SQL_TEXT = 3;
 constexpr int SQL_NULL = 5;
@@ -367,6 +451,12 @@ std::string column_string(const SQLiteReader &reader, sqlite3_stmt *stmt, int in
 	return {reinterpret_cast<const char *>(value), static_cast<std::size_t>(reader.column_bytes(stmt, index))};
 }
 
+std::uint8_t column_weapon(const SQLiteReader &reader, sqlite3_stmt *stmt, int index)
+{
+	const auto value = column_integer(reader, stmt, index);
+	return value > 0 && value <= MAX_WEAPON_ID ? static_cast<std::uint8_t>(value) : 0;
+}
+
 bool next_row(const SQLite &api, sqlite3 *db, const Statement &query)
 {
 	const int rc = api.step(query.get());
@@ -392,12 +482,13 @@ std::vector<HistoryEntry> readHistory(const std::filesystem::path &path)
 
 	// A single SELECT holds one read snapshot. The LEFT JOIN includes empty
 	// combats, and the participant combat_id index avoids a per-combat scan.
-	const Statement query(api, db.get(), R"sql(
+	const auto sql = with_weapons(api, db.get(), R"sql(
 SELECT c.id, c.started_at, c.ended_at, c.duration_ms, c.end_reason,
-       p.combat_id, p.participant_id, p.name, p.direct_damage, p.dot_damage, p.healing, p.active_ms
+       p.combat_id, p.participant_id, p.name, p.direct_damage, p.dot_damage, p.healing, p.active_ms, @weapons@
 FROM combats AS c LEFT JOIN participants AS p ON p.combat_id = c.id
 ORDER BY c.started_at DESC, c.id DESC, p.participant_id;
-)sql");
+)sql", "participants", "p.");
+	const Statement query(api, db.get(), sql.c_str());
 	auto *stmt = query.get();
 	const auto integer = [&](int column) {
 		if (reader.column_type(stmt, column) != SQL_INTEGER)
@@ -449,7 +540,7 @@ ORDER BY c.started_at DESC, c.id DESC, p.participant_id;
 		{
 			entries.back().combat.participants.push_back({text(6), text(7),
 				static_cast<std::uint64_t>(nonnegative(8)), static_cast<std::uint64_t>(nonnegative(9)),
-				static_cast<std::uint64_t>(nonnegative(10)), nonnegative(11)});
+				static_cast<std::uint64_t>(nonnegative(10)), nonnegative(11), column_weapon(reader, stmt, 12), column_weapon(reader, stmt, 13)});
 		}
 	}
 	// Entity IDs can be reused: only recover nicknames for stable character IDs.
@@ -506,11 +597,12 @@ std::vector<HistoryRosterSnapshot> readRosterHistory(const std::filesystem::path
 	const SQLiteReader reader;
 	const auto db = open_for_read(reader, path);
 	if (!db || !has_table(reader.api, db.get(), "party_snapshots")) return {};
-	const Statement query(reader.api, db.get(), R"sql(
- SELECT s.id, s.recorded_at, m.snapshot_id, m.participant_id, m.name, m.entity_id
+	const auto sql = with_weapons(reader.api, db.get(), R"sql(
+ SELECT s.id, s.recorded_at, m.snapshot_id, m.participant_id, m.name, m.entity_id, @weapons@
  FROM party_snapshots AS s LEFT JOIN party_members AS m ON m.snapshot_id=s.id
  ORDER BY s.recorded_at DESC, s.id DESC, m.position;
- )sql");
+ )sql", "party_members", "m.");
+	const Statement query(reader.api, db.get(), sql.c_str());
 	std::vector<HistoryRosterSnapshot> result;
 	const auto stmt = query.get();
 	while (next_row(reader.api, db.get(), query))
@@ -519,7 +611,32 @@ std::vector<HistoryRosterSnapshot> readRosterHistory(const std::filesystem::path
 		if (result.empty() || result.back().id != id)
 			result.push_back({id, column_integer(reader, stmt, 1), {}});
 		if (reader.column_type(stmt, 2) != SQL_NULL)
-			result.back().members.push_back({column_string(reader, stmt, 3), column_string(reader, stmt, 4), column_string(reader, stmt, 5)});
+			result.back().members.push_back({column_string(reader, stmt, 3), column_string(reader, stmt, 4), column_string(reader, stmt, 5), column_weapon(reader, stmt, 6), column_weapon(reader, stmt, 7)});
+	}
+	return result;
+}
+
+std::vector<HistoryGuildSnapshot> readGuildHistory(const std::filesystem::path &path)
+{
+	const SQLiteReader reader;
+	const auto db = open_for_read(reader, path);
+	if (!db || !has_table(reader.api, db.get(), "guild_snapshots")) return {};
+	const auto sql = with_weapons(reader.api, db.get(), R"sql(
+ SELECT s.id,s.recorded_at,m.snapshot_id,m.participant_id,m.name,m.contribution,m.activity_points,m.online,m.last_activity_ms, @weapons@
+ FROM guild_snapshots AS s LEFT JOIN guild_members AS m ON m.snapshot_id=s.id
+ ORDER BY s.recorded_at DESC,s.id DESC,m.participant_id;
+ )sql", "guild_members", "m.");
+	const Statement query(reader.api, db.get(), sql.c_str());
+	const auto stmt = query.get();
+	const auto integer = [&](int field) { return column_integer(reader, stmt, field); };
+	std::vector<HistoryGuildSnapshot> result;
+	while (next_row(reader.api, db.get(), query))
+	{
+		const auto id = integer(0);
+		if (result.empty() || result.back().id != id) result.push_back({id, integer(1), {}});
+		if (reader.column_type(stmt, 2) != SQL_NULL)
+			result.back().members.push_back({column_string(reader, stmt, 3), column_string(reader, stmt, 4),
+				static_cast<std::uint64_t>(integer(5)), static_cast<std::uint64_t>(integer(6)), integer(7) != 0, integer(8), column_weapon(reader, stmt, 9), column_weapon(reader, stmt, 10)});
 	}
 	return result;
 }
@@ -529,10 +646,14 @@ std::vector<HistoryQFailure> readQFailures(const std::filesystem::path &path)
 	const SQLiteReader reader;
 	const auto db = open_for_read(reader, path);
 	if (!db || !has_table(reader.api, db.get(), "q_failures")) return {};
-	const Statement query(reader.api, db.get(), R"sql(
- SELECT occurred_at, participant_id, name, attack_skill_id, attack_entity_id, attack_cast_id
+	auto sql = with_weapons(reader.api, db.get(), R"sql(
+ SELECT occurred_at, participant_id, name, attack_skill_id, attack_entity_id, attack_cast_id, @weapons@, @battle@
  FROM q_failures ORDER BY occurred_at DESC, id DESC;
- )sql");
+ )sql", "q_failures", "");
+	constexpr std::string_view battle_marker = "@battle@";
+	sql.replace(sql.find(battle_marker), battle_marker.size(),
+		has_column(reader.api, db.get(), "q_failures", "battle_id") ? "COALESCE(battle_id,0)" : "0");
+	const Statement query(reader.api, db.get(), sql.c_str());
 	std::vector<HistoryQFailure> result;
 	const auto stmt = query.get();
 	const auto number = [&](int index) {
@@ -545,8 +666,63 @@ std::vector<HistoryQFailure> readQFailures(const std::filesystem::path &path)
 	};
 	while (next_row(reader.api, db.get(), query))
 		result.push_back({column_integer(reader, stmt, 0), column_string(reader, stmt, 1), column_string(reader, stmt, 2),
-			number(3), number(4), number(5)});
+			number(3), number(4), number(5), column_weapon(reader, stmt, 6), column_weapon(reader, stmt, 7), column_integer(reader, stmt, 8)});
 	return result;
+}
+
+void HistoryStore::saveGuild(const std::vector<HistoryGuildSnapshot> &snapshots)
+{
+	if (snapshots.empty()) return;
+	const std::lock_guard lock(impl->mutex);
+	const auto &api = impl->api;
+	auto *db = impl->db.get();
+	Transaction transaction(api, db);
+	Statement snapshot(api, db, "INSERT INTO guild_snapshots(recorded_at) VALUES (?)");
+	Statement member(api, db, "INSERT INTO guild_members(snapshot_id,participant_id,name,contribution,activity_points,online,last_activity_ms,first_weapon,second_weapon) VALUES (?,?,?,?,?,?,?,?,?)");
+	for (const auto &entry : snapshots)
+	{
+		snapshot.bind(1, entry.recorded_at);
+		snapshot.insert();
+		const auto id = api.last_insert_rowid(db);
+		for (const auto &player : entry.members)
+		{
+			if (player.contribution > INTEGER_MAX || player.activity_points > INTEGER_MAX)
+				throw std::runtime_error("Guild score overflow");
+			member.bind(1, id);
+			member.bind(2, player.participant_id);
+			member.bind(3, player.name);
+			member.bind(4, static_cast<std::int64_t>(player.contribution));
+			member.bind(5, static_cast<std::int64_t>(player.activity_points));
+			member.bind(6, static_cast<std::int64_t>(player.online));
+			member.bind(7, player.last_activity_ms);
+			member.bind(8, player.first_weapon);
+			member.bind(9, player.second_weapon);
+			member.insert();
+		}
+	}
+	transaction.commit();
+}
+
+namespace
+{
+void insert_q_failures(const SQLite &api, sqlite3 *db, const std::vector<HistoryQFailure> &failures, std::int64_t battle_id)
+{
+	if (failures.empty()) return;
+	Statement failure(api, db, "INSERT INTO q_failures(occurred_at,participant_id,name,attack_skill_id,attack_entity_id,attack_cast_id,first_weapon,second_weapon,battle_id) VALUES (?,?,?,?,?,?,?,?,NULLIF(?,0))");
+	for (const auto &event : failures)
+	{
+		failure.bind(4, std::to_string(event.attack_skill_id));
+		failure.bind(5, std::to_string(event.attack_entity_id));
+		failure.bind(6, std::to_string(event.attack_cast_id));
+		failure.bind(1, event.occurred_at);
+		failure.bind(2, event.participant_id);
+		failure.bind(3, event.name);
+		failure.bind(7, event.first_weapon);
+		failure.bind(8, event.second_weapon);
+		failure.bind(9, battle_id);
+		failure.insert();
+	}
+}
 }
 
 void HistoryStore::saveLogs(const std::vector<HistoryRosterSnapshot> &snapshots, const std::vector<HistoryQFailure> &failures)
@@ -557,7 +733,7 @@ void HistoryStore::saveLogs(const std::vector<HistoryRosterSnapshot> &snapshots,
 	const std::scoped_lock lock(impl->mutex);
 	Transaction transaction(api, db);
 	Statement snapshot(api, db, "INSERT INTO party_snapshots(recorded_at) VALUES (?)");
-	Statement member(api, db, "INSERT INTO party_members(snapshot_id,position,participant_id,name,entity_id) VALUES (?,?,?,?,?)");
+	Statement member(api, db, "INSERT INTO party_members(snapshot_id,position,participant_id,name,entity_id,first_weapon,second_weapon) VALUES (?,?,?,?,?,?,?)");
 	for (const auto &party : snapshots)
 	{
 		snapshot.bind(1, party.recorded_at);
@@ -571,20 +747,12 @@ void HistoryStore::saveLogs(const std::vector<HistoryRosterSnapshot> &snapshots,
 			member.bind(3, player.participant_id);
 			member.bind(4, player.name);
 			member.bind(5, player.entity_id);
+			member.bind(6, player.first_weapon);
+			member.bind(7, player.second_weapon);
 			member.insert();
 		}
 	}
-	Statement failure(api, db, "INSERT INTO q_failures(occurred_at,participant_id,name,attack_skill_id,attack_entity_id,attack_cast_id) VALUES (?,?,?,?,?,?)");
-	for (const auto &event : failures)
-	{
-		failure.bind(4, std::to_string(event.attack_skill_id));
-		failure.bind(5, std::to_string(event.attack_entity_id));
-		failure.bind(6, std::to_string(event.attack_cast_id));
-		failure.bind(1, event.occurred_at);
-		failure.bind(2, event.participant_id);
-		failure.bind(3, event.name);
-		failure.insert();
-	}
+	insert_q_failures(api, db, failures, 0);
 	transaction.commit();
 }
 
@@ -594,7 +762,8 @@ HistoryStore::HistoryStore(const std::filesystem::path &path) : impl(std::make_u
 
 HistoryStore::~HistoryStore() = default;
 
-void HistoryStore::save(const HistoryCombat &combat, const std::vector<HistoryTimelineEvent> &timeline)
+void HistoryStore::save(const HistoryCombat &combat, const std::vector<HistoryTimelineEvent> &timeline,
+	const std::vector<HistoryQFailure> &failures)
 {
 	std::uint64_t direct_damage = 0;
 	std::uint64_t dot_damage = 0;
@@ -621,7 +790,7 @@ void HistoryStore::save(const HistoryCombat &combat, const std::vector<HistoryTi
 	combat_insert.insert();
 	const auto combat_id = api.last_insert_rowid(db);
 
-	Statement participant_insert(api, db, "INSERT INTO participants (combat_id, participant_id, name, direct_damage, dot_damage, healing, active_ms) VALUES (?, ?, ?, ?, ?, ?, ?)");
+	Statement participant_insert(api, db, "INSERT INTO participants (combat_id, participant_id, name, direct_damage, dot_damage, healing, active_ms, first_weapon, second_weapon) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
 	for (const auto &participant : combat.participants)
 	{
 		participant_insert.bind(1, combat_id);
@@ -631,6 +800,8 @@ void HistoryStore::save(const HistoryCombat &combat, const std::vector<HistoryTi
 		participant_insert.bind(5, static_cast<std::int64_t>(participant.dot_damage));
 		participant_insert.bind(6, static_cast<std::int64_t>(participant.healing));
 		participant_insert.bind(7, participant.active_ms);
+		participant_insert.bind(8, participant.first_weapon);
+		participant_insert.bind(9, participant.second_weapon);
 		participant_insert.insert();
 	}
 	if (!timeline.empty())
@@ -649,6 +820,7 @@ void HistoryStore::save(const HistoryCombat &combat, const std::vector<HistoryTi
 			sample.insert();
 		}
 	}
+	insert_q_failures(api, db, failures, combat_id);
 	transaction.commit();
 }
 

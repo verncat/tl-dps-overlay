@@ -106,7 +106,7 @@ constexpr int FIXED_ROW_W = NAME_X + NAME_ICON_W + 2 * COLUMN_GAP + BAR_W + DPS_
 constexpr int DAMAGE_PERCENT_W = 40;	// minimum percentage cell; amounts share the remaining width
 constexpr float BAR_LABEL_INSET = 3.0f; // leave room for each value's outline
 
-// Screenshot, reset and history sit on the left; DoT, capture mode, lock and close on the right.
+// Screenshot, reset, history and unlocked sorting sit on the left; DoT, capture mode, lock and close on the right.
 constexpr int BUTTON = 20;
 constexpr float CONTROL_GLYPH_SIZE = 12.0f;
 constexpr float CONTROL_STROKE = 2.0f;
@@ -119,6 +119,7 @@ enum class ControlButton
 	SCREENSHOT,
 	RESET,
 	HISTORY,
+	SORT,
 	DOT,
 	MODE,
 	PIN,
@@ -537,6 +538,17 @@ RECT history_rect()
 	const int left = reset_rect().right + BUTTON_GAP;
 	return RECT{left, BUTTON_ROW_TOP, left + BUTTON, BUTTON_ROW_TOP + BUTTON};
 }
+
+constexpr RECT sort_rect()
+{
+	const int left = BUTTON_EDGE + 3 * (BUTTON + BUTTON_GAP);
+	return RECT{left, BUTTON_ROW_TOP, left + BUTTON, BUTTON_ROW_TOP + BUTTON};
+}
+
+// Keep two countdown digits and the zoom slider clear of the unlocked
+// controls even if a narrow custom font reduces the measured nickname width.
+constexpr int MIN_TOOLBAR_W = sort_rect().right + 2 * BUTTON_GAP + 2 * static_cast<int>(TEXT_SIZE) +
+	ZOOM_CONTROL_W + 4 * (BUTTON + BUTTON_GAP) + BUTTON_EDGE;
 
 // The target-cycle button, left of the target name and vertically centred in the
 // name row. Fixed position so its locked-mode popup never needs repositioning.
@@ -1214,6 +1226,21 @@ void draw_history_icon(Graphics &g, const RECT &bounds)
 		{
 			g.DrawLine(&pen, cx - 2.0f, cy + y, cx + 2.0f, cy + y);
 		}
+	}, 1.4f, Color(255, 205, 210, 215));
+}
+
+void draw_sort_icon(Graphics &g, const RECT &bounds, bool ascending)
+{
+	const float cx = static_cast<float>(bounds.left) + BUTTON * 0.5f;
+	const float cy = static_cast<float>(bounds.top) + BUTTON * 0.5f;
+	const float direction = ascending ? -1.0f : 1.0f;
+	outlined_stroke([&](const Pen &pen) {
+		g.DrawLine(&pen, cx - 6, cy - 4, cx + 1, cy - 4);
+		g.DrawLine(&pen, cx - 6, cy, cx - 1, cy);
+		g.DrawLine(&pen, cx - 6, cy + 4, cx - 3, cy + 4);
+		g.DrawLine(&pen, cx + 4, cy - 5, cx + 4, cy + 5);
+		g.DrawLine(&pen, cx + 2, cy + 3 * direction, cx + 4, cy + 5 * direction);
+		g.DrawLine(&pen, cx + 6, cy + 3 * direction, cx + 4, cy + 5 * direction);
 	}, 1.4f, Color(255, 205, 210, 215));
 }
 
@@ -2704,7 +2731,7 @@ void Overlay::run()
 				Font font(font_family, TEXT_SIZE, TEXT_STYLE, UnitPixel);
 				RectF bounds;
 				status = measure.MeasureString(L"ШШ…", -1, &font, PointF{}, &bounds);
-				minimum_logical_width = FIXED_ROW_W + static_cast<int>(std::ceil(bounds.Width));
+				minimum_logical_width = std::max(MIN_TOOLBAR_W, FIXED_ROW_W + static_cast<int>(std::ceil(bounds.Width)));
 				minimum_message_height = static_cast<int>(std::ceil(2.0f * font.GetHeight(&measure) + 2.0f * MESSAGE_INSET));
 			}
 			ReleaseDC(nullptr, screen);
@@ -3249,10 +3276,41 @@ void Overlay::render_frame()
 		order.push_back(caster);
 	}
 
-	// Rank by total damage dealt, not DPS: a bursty player who died mid-fight
-	// still contributes less overall than a steady lower-DPS player.
+	// Sort on the unanimated snapshot values. Damage is taken from the same
+	// (direct-only or combined) view used by the displayed damage and DPS.
+	std::map<CasterKey, std::wstring> nicknames;
+	if (player_sort == PlayerSort::Nickname)
+	{
+		for (const auto &[caster, name] : summary.caster_names)
+			nicknames.try_emplace(caster, utf8_to_wide(name));
+	}
+	const auto nickname_order = [&](const CasterKey &a, const CasterKey &b) {
+		const auto left = nicknames.find(a), right = nicknames.find(b);
+		if (left == nicknames.end() || right == nicknames.end()) return 0;
+		const int result = CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE, left->second.c_str(), -1,
+			right->second.c_str(), -1, nullptr, nullptr, 0);
+		return result ? result - CSTR_EQUAL : left->second.compare(right->second);
+	};
+	const auto compare = [](auto a, auto b) { return a < b ? -1 : b < a ? 1 : 0; };
 	std::sort(order.begin(), order.end(), [&](const CasterKey &a, const CasterKey &b) {
-		return summary.casters.at(a).damage > summary.casters.at(b).damage;
+		const auto &left = summary.casters.at(a), &right = summary.casters.at(b);
+		int result = 0;
+		switch (player_sort)
+		{
+			case PlayerSort::Damage: result = compare(left.damage, right.damage); break;
+			case PlayerSort::Dps:
+				result = compare(std::isfinite(left.dps) ? left.dps : 0.0, std::isfinite(right.dps) ? right.dps : 0.0);
+				break;
+			case PlayerSort::Healing: result = compare(left.healing, right.healing); break;
+			case PlayerSort::Nickname:
+				// Unknown names stay after named players in either direction.
+				if (nicknames.contains(a) != nicknames.contains(b)) return nicknames.contains(a);
+				result = nickname_order(a, b);
+				break;
+		}
+		if (result) return player_sort_ascending ? result < 0 : result > 0;
+		// Identity breaks ties in either direction; equal rows don't reshuffle.
+		return a < b;
 	});
 
 	// A death-marker row sits between the target name and the HP bar. Its space
@@ -3315,8 +3373,8 @@ void Overlay::render_frame()
 		}
 	}
 
-	// Damage-share outlines on the HP bar's empty portion: one unfilled segment per
-	// visible row, in list order (rank 1 = highest damage), coloured by that rank.
+	// Each visible row uses its displayed rank for its badge and color. The HP
+	// segments use the same order/colors, but always encode actual damage share.
 	std::vector<std::pair<double, Color>> hp_segments;
 
 	if (summary.started && summary.has_target_hp && summary.target_max_hp > 0 && players > 0 && summary.total_damage > 0)
@@ -3663,10 +3721,17 @@ void Overlay::render_frame()
 		draw_reset_icon(g, rx, ry);
 		draw_screenshot_icon(g, sx, sy);
 
-		// Idle-reset countdown, to the right of the reset button in the top row.
+		const RECT sort = sort_rect();
+		if (!pinned)
+		{
+			draw_button_background(g, sort, ControlButton::SORT, visual, now);
+			draw_sort_icon(g, sort, player_sort_ascending);
+		}
+
+		// Idle-reset countdown follows the last visible control on the left.
 		if (summary.reset_countdown > 0)
 		{
-			const float countdown_x = static_cast<float>(history.right + BUTTON_GAP);
+			const float countdown_x = static_cast<float>((pinned ? history.right : sort.right) + BUTTON_GAP);
 			const int countdown_right = pinned ? dot.left : zoom_rect(width).left;
 			const RectF countdown_layout(countdown_x, BUTTON_ROW_TOP + center_nudge(TEXT_SIZE), static_cast<float>(countdown_right - BUTTON_GAP) - countdown_x, BUTTON);
 			draw_label(std::to_wstring(animated_count(visual.reset_countdown, summary.reset_countdown, now)).c_str(), Color(255, 236, 158, 74), countdown_layout, StringAlignmentNear);
@@ -3804,6 +3869,36 @@ void Overlay::render_frame()
 	}
 }
 
+void Overlay::show_sort_menu(HWND hwnd, POINT screen_point)
+{
+	if (pinned || window_dragging || splitter_dragging || zoom_dragging) return;
+
+	const HMENU menu = CreatePopupMenu();
+	if (!menu) return;
+	constexpr UINT DAMAGE = 1, DPS = 2, HEALING = 3, NICKNAME = 4, ASCENDING = 5, DESCENDING = 6;
+	const bool ok = AppendMenuW(menu, MF_STRING, DAMAGE, L"По общему урону") &&
+		AppendMenuW(menu, MF_STRING, DPS, L"По DPS") &&
+		AppendMenuW(menu, MF_STRING, HEALING, L"По лечению") &&
+		AppendMenuW(menu, MF_STRING, NICKNAME, L"По нику") &&
+		AppendMenuW(menu, MF_SEPARATOR, 0, nullptr) &&
+		AppendMenuW(menu, MF_STRING, ASCENDING, L"По возрастанию") &&
+		AppendMenuW(menu, MF_STRING, DESCENDING, L"По убыванию");
+	UINT command = 0;
+	if (ok)
+	{
+		CheckMenuRadioItem(menu, DAMAGE, NICKNAME, DAMAGE + static_cast<UINT>(player_sort), MF_BYCOMMAND);
+		CheckMenuRadioItem(menu, ASCENDING, DESCENDING, player_sort_ascending ? ASCENDING : DESCENDING, MF_BYCOMMAND);
+		// Use the layered overlay as owner without taking foreground focus away from the game.
+		command = static_cast<UINT>(TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+			screen_point.x, screen_point.y, hwnd, nullptr));
+	}
+	DestroyMenu(menu);
+	if (!command || pinned || stop_requested.load(std::memory_order_relaxed)) return;
+	if (command >= DAMAGE && command <= NICKNAME) player_sort = static_cast<PlayerSort>(command - DAMAGE);
+	else if (command == ASCENDING || command == DESCENDING) player_sort_ascending = command == ASCENDING;
+	render();
+}
+
 LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
 {
 	auto *self = reinterpret_cast<Overlay *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -3900,8 +3995,9 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 
 			pt = logical_point(pt, self->zoom_percent);
 			const RECT slider = zoom_rect(width);
+			const RECT sort = sort_rect();
 
-			if (!self->pinned && (PtInRect(&slider, pt) || splitter_hit_test(self->splitter_rect, pt)))
+			if (!self->pinned && (PtInRect(&slider, pt) || PtInRect(&sort, pt) || splitter_hit_test(self->splitter_rect, pt)))
 			{
 				return HTCLIENT;
 			}
@@ -3922,6 +4018,22 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 
 			return self->pinned ? HTTRANSPARENT : HTCAPTION;
 		}
+		case WM_CONTEXTMENU:
+			// DefWindowProc routes both client and caption right-clicks here.
+			// Keeping the existing hit tests preserves left drag/resize and pinned clicks.
+			if (self && hwnd == self->window.load() && !self->pinned)
+			{
+				POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+				if (lparam == -1)
+				{
+					const RECT anchor = physical_rect(sort_rect(), self->zoom_percent);
+					point = POINT{anchor.left, anchor.bottom};
+					if (!ClientToScreen(hwnd, &point)) return 0;
+				}
+				self->show_sort_menu(hwnd, point);
+				return 0;
+			}
+			break;
 		case WM_NCLBUTTONDOWN:
 			if (self && hwnd == self->window.load() && !self->pinned && (wparam == HTCAPTION || (wparam >= HTLEFT && wparam <= HTBOTTOMRIGHT)))
 			{
@@ -3964,6 +4076,20 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 
 			const POINT pointer{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
 			const POINT pt = logical_point(pointer, self->zoom_percent);
+			const RECT sort = sort_rect();
+			if (hwnd == self->window.load() && !self->pinned && PtInRect(&sort, pt))
+			{
+				const RECT anchor = physical_rect(sort, self->zoom_percent);
+				POINT menu_pos{anchor.left, anchor.bottom};
+				if (ClientToScreen(hwnd, &menu_pos))
+				{
+					self->animation->press(ControlButton::SORT, animation_seconds());
+					self->render();
+					self->show_sort_menu(hwnd, menu_pos);
+				}
+				return 0;
+			}
+
 			RECT client{};
 			GetClientRect(hwnd, &client);
 			const int width = logical_extent(client.right, self->zoom_percent);

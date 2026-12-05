@@ -1,0 +1,388 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TL DPS Overlay Sync API v1 \u2014 report data objects",
+  "description": "Validate data using the matching #/$defs/<dataset>. API semantics, cross-field validation and normalization are defined in site-sync-api.md.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/battles"
+    },
+    {
+      "$ref": "#/$defs/party"
+    },
+    {
+      "$ref": "#/$defs/guild"
+    },
+    {
+      "$ref": "#/$defs/q_failures"
+    }
+  ],
+  "$defs": {
+    "u64": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,19})(?![\\s\\S])",
+      "description": "Decimal string, <= 18446744073709551615 (check numeric upper bound separately)."
+    },
+    "guild_counter": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,19})(?![\\s\\S])",
+      "description": "Decimal string, <= 9223372036854775807 (check numeric upper bound separately)."
+    },
+    "ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 253402300799999
+    },
+    "participant_id": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^(?:char:(?:0|[1-9][0-9]{0,19})|entity:(?:0|[1-9][0-9]{0,19})(?:@[0-9]+:[0-9]+)?)(?![\\s\\S])"
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[^\\u0000]*(?![\\s\\S])",
+      "maxLength": 320,
+      "description": "Enforce 320 bytes in UTF-8 separately."
+    },
+    "weapons": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {
+        "anyOf": [
+          {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "battle_participant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "participant_id",
+        "name",
+        "direct_damage",
+        "dot_damage",
+        "healing",
+        "active_ms",
+        "weapons"
+      ],
+      "properties": {
+        "participant_id": {
+          "$ref": "#/$defs/participant_id"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/name"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "direct_damage": {
+          "$ref": "#/$defs/u64"
+        },
+        "dot_damage": {
+          "$ref": "#/$defs/u64"
+        },
+        "healing": {
+          "$ref": "#/$defs/u64"
+        },
+        "active_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "weapons": {
+          "$ref": "#/$defs/weapons"
+        }
+      }
+    },
+    "timeline_point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "elapsed_ms",
+        "participant_id",
+        "damage",
+        "healing",
+        "q_failures"
+      ],
+      "properties": {
+        "elapsed_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "participant_id": {
+          "$ref": "#/$defs/participant_id"
+        },
+        "damage": {
+          "$ref": "#/$defs/u64"
+        },
+        "healing": {
+          "$ref": "#/$defs/u64"
+        },
+        "q_failures": {
+          "$ref": "#/$defs/u64"
+        }
+      }
+    },
+    "party_member": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "participant_id",
+        "name",
+        "entity_id",
+        "weapons"
+      ],
+      "properties": {
+        "participant_id": {
+          "$ref": "#/$defs/participant_id"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/name"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entity_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/u64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "weapons": {
+          "$ref": "#/$defs/weapons"
+        }
+      }
+    },
+    "guild_member": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "participant_id",
+        "name",
+        "contribution",
+        "activity_points",
+        "online",
+        "last_activity_at_ms",
+        "weapons"
+      ],
+      "properties": {
+        "participant_id": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/participant_id"
+            },
+            {
+              "pattern": "^char:"
+            }
+          ]
+        },
+        "name": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/name"
+            },
+            {
+              "minLength": 1
+            }
+          ]
+        },
+        "contribution": {
+          "$ref": "#/$defs/guild_counter"
+        },
+        "activity_points": {
+          "$ref": "#/$defs/guild_counter"
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "last_activity_at_ms": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ms"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "weapons": {
+          "$ref": "#/$defs/weapons"
+        }
+      }
+    },
+    "battles": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "started_at_ms",
+        "ended_at_ms",
+        "duration_ms",
+        "end_reason",
+        "participants",
+        "timeline"
+      ],
+      "properties": {
+        "started_at_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "ended_at_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "duration_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "end_reason": {
+          "type": "string",
+          "pattern": "^[a-z_]{1,48}(?![\\s\\S])"
+        },
+        "participants": {
+          "type": "array",
+          "maxItems": 4096,
+          "items": {
+            "$ref": "#/$defs/battle_participant"
+          }
+        },
+        "timeline": {
+          "type": "array",
+          "maxItems": 100000,
+          "items": {
+            "$ref": "#/$defs/timeline_point"
+          }
+        }
+      }
+    },
+    "party": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "recorded_at_ms",
+        "members"
+      ],
+      "properties": {
+        "recorded_at_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "members": {
+          "type": "array",
+          "maxItems": 4096,
+          "items": {
+            "$ref": "#/$defs/party_member"
+          }
+        }
+      }
+    },
+    "guild": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "recorded_at_ms",
+        "members"
+      ],
+      "properties": {
+        "recorded_at_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "members": {
+          "type": "array",
+          "maxItems": 4096,
+          "items": {
+            "$ref": "#/$defs/guild_member"
+          }
+        }
+      }
+    },
+    "q_failures": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "occurred_at_ms",
+        "participant_id",
+        "name",
+        "attack_skill_id",
+        "attack_entity_id",
+        "attack_cast_id",
+        "weapons",
+        "battle_id"
+      ],
+      "properties": {
+        "occurred_at_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "participant_id": {
+          "$ref": "#/$defs/participant_id"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/name"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attack_skill_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/u64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attack_entity_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/u64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attack_cast_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/u64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "weapons": {
+          "$ref": "#/$defs/weapons"
+        },
+        "battle_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Canonical UUID of an explicitly linked battle in the same scope, or null."
+        }
+      }
+    }
+  }
+}

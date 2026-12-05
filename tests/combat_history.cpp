@@ -93,7 +93,7 @@ int main(int argc, char **argv)
 	} cleanup{path};
 	dps::HistoryStore nickname_store(path);
 	nickname_store.save({1, 1001, 1000, "idle", {{"char:101", "#101", 10, 0, 0, 0}, {"entity:16", "#16", 20, 0, 0, 0}}});
-	nickname_store.save({1002, 2002, 1000, "idle", {{"char:101", "Пижон", 10, 0, 0, 0}, {"entity:16", "Другой", 20, 0, 0, 0}}},
+	nickname_store.save({1002, 2002, 1000, "idle", {{"char:101", "Пижон", 10, 0, 0, 0, 2, 3}, {"entity:16", "Другой", 20, 0, 0, 0}}},
 		{{0, "char:101", 10, 0, 0}, {1000, "entity:16", 20, 9, 1}});
 	check(dps::readCombatTimeline(1, path).empty());
 	const auto timeline = dps::readCombatTimeline(2, path);
@@ -101,14 +101,47 @@ int main(int argc, char **argv)
 	check(timeline[1].participant_id == "entity:16" && timeline[1].healing == 9 && timeline[1].q_failures == 1);
 	check(dps::readRosterHistory(path).empty() && dps::readQFailures(path).empty());
 	constexpr std::uint64_t full_id = 18446744073709551615ULL;
-	nickname_store.saveLogs({{0, 1700000000100, {{"char:101", "Пижон", "16"}, {"char:102", "Bravo", ""}}}},
-		{{1700000000200, "char:101", "Пижон", full_id, 24, 42}, {1700000000300, "entity:17@session", "", 1, 24, 42}});
+	nickname_store.saveLogs({{0, 1700000000100, {{"char:101", "Пижон", "16", 4, 7}, {"char:102", "Bravo", ""}}}},
+		{{1700000000200, "char:101", "Пижон", full_id, 24, 42, 3, 8}, {1700000000300, "entity:17@session", "", 1, 24, 42}});
 	const auto rosters = dps::readRosterHistory(path);
 	const auto failures = dps::readQFailures(path);
 	check(rosters.size() == 1 && rosters[0].recorded_at == 1700000000100 && rosters[0].members.size() == 2);
 	check(rosters[0].members[0].name == "Пижон" && rosters[0].members[0].entity_id == "16" && rosters[0].members[1].entity_id.empty());
 	check(failures.size() == 2 && failures[0].occurred_at == 1700000000300 && failures[1].attack_skill_id == full_id);
 	check(failures[1].name == "Пижон" && failures[1].attack_cast_id == 42);
+	check(dps::readGuildHistory(path).empty());
+	nickname_store.saveGuild({{0, 1700100000000, {{"char:101", "Тест,Игрок", 123, 456, true, 1700000000500, 9, 6},
+		{"char:102", "Bravo", 0, 0, false, 1700000000101}}}, {0, 1700090000000, {{"char:101", "Тест,Игрок", 123, 455, true, 1700000000500}}}});
+	const auto guild = dps::readGuildHistory(path);
+	check(guild.size() == 2 && guild[0].recorded_at == 1700100000000 && guild[0].members.size() == 2);
+	const auto &online = guild[0].members[0], &offline = guild[0].members[1];
+	check(online.participant_id == "char:101" && online.name == "Тест,Игрок" && online.contribution == 123 && online.activity_points == 456 && online.online);
+	check(!offline.online && offline.contribution == 0 && offline.activity_points == 0 && offline.last_activity_ms == 1700000000101);
+	check(guild[1].members.front().activity_points == 455);
+	check(online.first_weapon == 9 && online.second_weapon == 6 && !offline.first_weapon && !offline.second_weapon);
+	check(rosters[0].members[0].first_weapon == 4 && rosters[0].members[0].second_weapon == 7);
+	check(failures[1].first_weapon == 3 && failures[1].second_weapon == 8);
 	const auto history = dps::readHistory(path);
+	check(history.size() == 2 && history[0].combat.participants[0].first_weapon == 2 && history[0].combat.participants[0].second_weapon == 3);
+	check(!history[1].combat.participants[0].first_weapon && !history[1].combat.participants[0].second_weapon);
 	check(history.size() == 2 && history[1].combat.participants[0].name == "Пижон" && history[1].combat.participants[1].name == "#16");
+	check(failures[0].battle_id == 0 && failures[1].battle_id == 0);
+	const dps::HistoryCombat linked_battle{3000, 4000, 1000, "idle", {{"char:101", "Pizho", 50, 0, 0, 1000}}};
+	const dps::HistoryQFailure linked_q{3890, "char:101", "Pizho", 3, 32, 55};
+	nickname_store.save(linked_battle, {{890, "char:101", 0, 0, 1}}, {linked_q});
+	const auto linked = dps::readQFailures(path);
+	const auto stored_battles = dps::readHistory(path);
+	check(linked.size() == 3 && linked.back().battle_id == stored_battles.front().id && linked.back().attack_cast_id == 55);
+	check(dps::readCombatTimeline(stored_battles.front().id, path).size() == 1);
+	const dps::HistoryQFailure invalid_q{4900, "char:101", "Pizho", 3, 32, 56, 99};
+	bool rejected = false;
+	try
+	{
+		nickname_store.save(linked_battle, {{890, "char:101", 0, 0, 1}}, {linked_q, invalid_q});
+	} catch (const std::exception &)
+	{
+		rejected = true;
+	}
+	check(rejected && dps::readHistory(path).size() == stored_battles.size() && dps::readQFailures(path).size() == linked.size());
+
 }

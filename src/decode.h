@@ -59,8 +59,12 @@ struct DeathMark
 // an unordered pair because swapping active weapons can switch slots
 struct WeaponPair
 {
-	std::uint8_t first = 0;	 // field 6 / 2
-	std::uint8_t second = 0; // field 7 / 2
+	std::uint8_t first = 0;
+	std::uint8_t second = 0;
+	bool operator==(const WeaponPair &other) const
+	{
+		return (first == other.first && second == other.second) || (first == other.second && second == other.first);
+	}
 };
 
 inline constexpr double DEFENSE_RESULT_SECONDS = 2.0;
@@ -142,6 +146,16 @@ public:
 		CasterKey player;
 		std::uint64_t damage = 0, healing = 0, q_failures = 0;
 	};
+	struct QFailure
+	{
+		double seconds = 0.0;
+		CasterKey defender;
+		std::string name; // empty if no confirmed nickname at the time of the hit
+		std::uint64_t attack_skill_id = 0;
+		std::uint64_t attack_entity_id = 0;
+		std::uint64_t attack_cast_id = 0;
+		WeaponPair weapons;
+	};
 	struct HistorySnapshot
 	{
 		double first_hit = 0.0;
@@ -149,6 +163,8 @@ public:
 		std::map<CasterKey, CasterStat> participants;
 		std::map<std::uint64_t, std::string> names;
 		std::vector<HistoryEvent> timeline;
+		std::vector<QFailure> q_failures; // exact events linked to this archived battle
+		std::map<CasterKey, WeaponPair> weapons; // known equipment keyed like participants
 	};
 	void archiveCombat(const char *reason);
 	void archiveIdleCombat(double seconds);
@@ -159,6 +175,7 @@ public:
 		std::uint64_t char_id = 0;
 		std::string name;
 		std::uint64_t entity_id = 0; // 0 when absent from the roster packet
+		WeaponPair weapons;
 		bool operator==(const PartyMember &) const = default;
 	};
 	struct PartySnapshot
@@ -166,17 +183,25 @@ public:
 		double seconds = 0.0;
 		std::vector<PartyMember> members; // canonical order by char_id
 	};
-	struct QFailure
+	struct GuildMember
+	{
+		std::uint64_t char_id = 0;
+		std::string name;
+		std::uint64_t contribution = 0;
+		std::uint64_t activity_points = 0;
+		bool online = false;
+		std::int64_t last_activity_ms = 0; // Unix time; used for the last-seen label when offline
+		WeaponPair weapons;
+		bool operator==(const GuildMember &) const = default;
+	};
+	struct GuildSnapshot
 	{
 		double seconds = 0.0;
-		CasterKey defender;
-		std::string name; // empty if no confirmed nickname at the time of the hit
-		std::uint64_t attack_skill_id = 0;
-		std::uint64_t attack_entity_id = 0;
-		std::uint64_t attack_cast_id = 0;
+		std::vector<GuildMember> members; // canonical order by char_id
 	};
-	// Connection-scoped queues are independent of damage batches and survive clear().
+	// Standalone logs survive clear(); associated Q are emitted only with the archive.
 	std::vector<PartySnapshot> takePartySnapshots();
+	std::vector<GuildSnapshot> takeGuildSnapshots();
 	std::vector<QFailure> takeQFailures();
 	bool hasCombat() const
 	{
@@ -205,8 +230,9 @@ private:
 	void remember_login_entity(double seconds);
 	static std::optional<PartyMember> profile_identity(const std::vector<ProtoField> &fields);
 	void remember_profile(std::span<const std::uint8_t> body, double seconds);
-	void remember_profile(const PartyMember &member, const std::vector<ProtoField> &fields, double seconds);
+	void remember_profile(const PartyMember &member, double seconds);
 	void observe_party_list(std::span<const std::uint8_t> body, double seconds);
+	void observe_guild_list(std::span<const std::uint8_t> body, double seconds);
 	void remember_entity_name(std::span<const std::uint8_t> body, double seconds);
 	void remember_visible(std::span<const std::uint8_t> body, double seconds);
 	void stop_caster(std::uint64_t entity_id, double seconds);
@@ -264,7 +290,11 @@ private:
 	std::map<CasterKey, DefenseState> caster_defenses;
 	std::vector<PartyMember> latest_party;
 	std::vector<PartySnapshot> pending_party_snapshots;
+	std::vector<GuildMember> latest_guild;
+	std::vector<GuildSnapshot> pending_guild_snapshots;
 	std::vector<QFailure> pending_q_failures;
+	std::vector<QFailure> combat_q_failures;
+	void release_combat_q_failures();
 	// The last hit on any target controls retention for the whole combat.
 	bool started = false;
 	double last_damage_seconds = 0.0;
