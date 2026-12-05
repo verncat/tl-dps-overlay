@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <compare>
 #include <map>
+#include <optional>
+#include <utility>
 #include <set>
 #include <span>
 #include <string>
@@ -132,6 +134,50 @@ public:
 
 	// Manual reset: drop the current/frozen combat back to the empty state.
 	void clear();
+
+	// All-target history is separate from the selected target and DoT UI toggle.
+	struct HistoryEvent
+	{
+		double seconds;
+		CasterKey player;
+		std::uint64_t damage = 0, healing = 0, q_failures = 0;
+	};
+	struct HistorySnapshot
+	{
+		double first_hit = 0.0;
+		double last_hit = 0.0;
+		std::map<CasterKey, CasterStat> participants;
+		std::map<std::uint64_t, std::string> names;
+		std::vector<HistoryEvent> timeline;
+	};
+	void archiveCombat(const char *reason);
+	void archiveIdleCombat(double seconds);
+	std::optional<std::pair<HistorySnapshot, const char *>> takeArchivedCombat();
+
+	struct PartyMember
+	{
+		std::uint64_t char_id = 0;
+		std::string name;
+		std::uint64_t entity_id = 0; // 0 when absent from the roster packet
+		bool operator==(const PartyMember &) const = default;
+	};
+	struct PartySnapshot
+	{
+		double seconds = 0.0;
+		std::vector<PartyMember> members; // canonical order by char_id
+	};
+	struct QFailure
+	{
+		double seconds = 0.0;
+		CasterKey defender;
+		std::string name; // empty if no confirmed nickname at the time of the hit
+		std::uint64_t attack_skill_id = 0;
+		std::uint64_t attack_entity_id = 0;
+		std::uint64_t attack_cast_id = 0;
+	};
+	// Connection-scoped queues are independent of damage batches and survive clear().
+	std::vector<PartySnapshot> takePartySnapshots();
+	std::vector<QFailure> takeQFailures();
 	bool hasCombat() const
 	{
 		return started;
@@ -157,7 +203,10 @@ private:
 	void discard_player_target(std::uint64_t entity_id);
 	void refresh_combat();
 	void remember_login_entity(double seconds);
+	static std::optional<PartyMember> profile_identity(const std::vector<ProtoField> &fields);
 	void remember_profile(std::span<const std::uint8_t> body, double seconds);
+	void remember_profile(const PartyMember &member, const std::vector<ProtoField> &fields, double seconds);
+	void observe_party_list(std::span<const std::uint8_t> body, double seconds);
 	void remember_entity_name(std::span<const std::uint8_t> body, double seconds);
 	void remember_visible(std::span<const std::uint8_t> body, double seconds);
 	void stop_caster(std::uint64_t entity_id, double seconds);
@@ -213,9 +262,14 @@ private:
 		double until = 0.0;
 	};
 	std::map<CasterKey, DefenseState> caster_defenses;
+	std::vector<PartyMember> latest_party;
+	std::vector<PartySnapshot> pending_party_snapshots;
+	std::vector<QFailure> pending_q_failures;
 	// The last hit on any target controls retention for the whole combat.
 	bool started = false;
 	double last_damage_seconds = 0.0;
+	bool combat_archived = false;
+	std::optional<std::pair<HistorySnapshot, const char *>> archived_combat;
 	enum class TimingKind
 	{
 		HIT,
@@ -227,7 +281,12 @@ private:
 		double seconds = 0.0;
 		CasterKey caster;
 		TimingKind kind = TimingKind::HIT;
+		std::uint64_t damage = 0;
 	};
+	// Damage is already represented by the per-target timing stream.
+	std::vector<HistoryEvent> extra_history_events;
+	bool timeline_complete = true;
+	void record_history_event(HistoryEvent event);
 	std::size_t timing_hits = 0;
 	struct TargetStat
 	{
@@ -249,6 +308,8 @@ private:
 		{
 			std::uint64_t skill_id = 0;
 			double started = 0.0;
+			// Exact defender captured when a BROKEN outcome is recorded for this cast.
+			std::set<CasterKey> failures;
 		};
 		// Match actual Q results, not ordinary hits inside the visible Q window.
 		std::map<std::uint64_t, QCast> q_casts;

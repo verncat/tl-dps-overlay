@@ -12,6 +12,7 @@
 #include "discovery.h"
 #include "firewall.h"
 #include "framing.h"
+#include "history.h"
 #include "npcap.h"
 #include "overlay.h"
 #include "protocol.h"
@@ -26,6 +27,7 @@
 #include <cwchar>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -806,7 +808,131 @@ private:
 	std::string recording_error;
 };
 
-void show_recording_errors(const MessageLog &messages, const RawPacketLog &raw, dps::Overlay &overlay)
+class CombatHistory
+{
+public:
+	const std::string &error() const { return last_error.empty() ? log_error : last_error; }
+
+	void new_capture() { ++capture_generation; }
+
+	bool collect(dps::Decoder &decoder)
+	{
+		collect_logs(decoder);
+		auto archived = decoder.takeArchivedCombat();
+		if (!archived)
+		{
+			return last_error.empty();
+		}
+
+		try
+		{
+			const auto &[snapshot, reason] = *archived;
+			dps::HistoryCombat combat;
+			combat.started_at = epoch_ms + static_cast<std::int64_t>(snapshot.first_hit * 1000.0);
+			combat.ended_at = epoch_ms + static_cast<std::int64_t>(snapshot.last_hit * 1000.0);
+			combat.duration_ms = combat.ended_at - combat.started_at;
+			combat.end_reason = reason;
+			for (const auto &[key, row] : snapshot.participants)
+			{
+				const auto name = snapshot.names.find(key.char_id);
+				combat.participants.push_back({key.char_id ? "char:" + std::to_string(key.char_id) : "entity:" + std::to_string(key.entity_id),
+					name == snapshot.names.end() ? "#" + std::to_string(key.char_id ? key.char_id : key.entity_id) : name->second,
+					row.damage - row.periodic_damage, row.periodic_damage, row.healing, static_cast<std::int64_t>(row.active_seconds * 1000.0)});
+			}
+
+			if (!store)
+			{
+				store.emplace();
+			}
+			// Compact high-rate hits into per-player one-second buckets. The
+			// point is placed at the last observed event in that bucket.
+			std::map<std::pair<dps::CasterKey, std::int64_t>, dps::HistoryTimelineEvent> buckets;
+			const auto add = [](std::uint64_t &total, std::uint64_t value) {
+				total += (std::min)(value, (std::numeric_limits<std::uint64_t>::max)() - total);
+			};
+			for (const auto &event : snapshot.timeline)
+			{
+				const auto ms = (std::max)(std::int64_t{0}, static_cast<std::int64_t>((event.seconds - snapshot.first_hit) * 1000.0 + 0.5));
+				auto &row = buckets[{event.player, ms / 1000}];
+				row.elapsed_ms = (std::max)(row.elapsed_ms, ms);
+				add(row.damage, event.damage);
+				add(row.healing, event.healing);
+				add(row.q_failures, event.q_failures);
+			}
+			std::vector<dps::HistoryTimelineEvent> timeline;
+			timeline.reserve(buckets.size());
+			for (auto &[position, row] : buckets)
+			{
+				const auto &key = position.first;
+				row.participant_id = key.char_id ? "char:" + std::to_string(key.char_id) : "entity:" + std::to_string(key.entity_id);
+				timeline.push_back(std::move(row));
+			}
+			store->save(combat, timeline);
+			last_error.clear();
+		} catch (const std::exception &error)
+		{
+			last_error = std::string("Не удалось записать бой в историю: ") + error.what();
+			OutputDebugStringA(last_error.c_str());
+		}
+		return last_error.empty();
+	}
+
+	bool close(dps::Decoder &decoder, const char *reason)
+	{
+		decoder.archiveCombat(reason);
+		return collect(decoder);
+	}
+
+private:
+	const std::int64_t epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+	std::optional<dps::HistoryStore> store;
+	std::string last_error, log_error;
+	std::uint64_t capture_generation = 0;
+	std::vector<dps::HistoryRosterSnapshot> pending_rosters;
+	std::vector<dps::HistoryQFailure> pending_failures;
+	Clock::time_point retry_logs_after{};
+
+	void collect_logs(dps::Decoder &decoder)
+	{
+		const auto timestamp = [&](double seconds) { return epoch_ms + static_cast<std::int64_t>(seconds * 1000.0); };
+		for (const auto &snapshot : decoder.takePartySnapshots())
+		{
+			if (pending_rosters.size() >= 256) break;
+			dps::HistoryRosterSnapshot row{0, timestamp(snapshot.seconds), {}};
+			for (const auto &player : snapshot.members)
+				row.members.push_back({"char:" + std::to_string(player.char_id), player.name,
+					player.entity_id ? std::to_string(player.entity_id) : std::string{}});
+			pending_rosters.push_back(std::move(row));
+		}
+		for (const auto &failure : decoder.takeQFailures())
+		{
+			if (pending_failures.size() >= 4096) break;
+			const auto &key = failure.defender;
+			const auto id = key.char_id ? "char:" + std::to_string(key.char_id) : "entity:" + std::to_string(key.entity_id) +
+				"@" + std::to_string(epoch_ms) + ":" + std::to_string(capture_generation);
+			pending_failures.push_back({timestamp(failure.seconds), id, failure.name,
+				failure.attack_skill_id, failure.attack_entity_id, failure.attack_cast_id});
+		}
+		if (pending_rosters.empty() && pending_failures.empty()) return;
+		const auto now = Clock::now();
+		if (now < retry_logs_after) return;
+		try
+		{
+			if (!store) store.emplace();
+			store->saveLogs(pending_rosters, pending_failures);
+			pending_rosters.clear();
+			pending_failures.clear();
+			log_error.clear();
+		} catch (const std::exception &error)
+		{
+			log_error = std::string("Не удалось записать состав или провал Q: ") + error.what();
+			OutputDebugStringA(log_error.c_str());
+			retry_logs_after = Clock::now() + std::chrono::seconds(2);
+		}
+	}
+};
+
+void show_recording_errors(const MessageLog &messages, const RawPacketLog &raw, const CombatHistory &history, dps::Overlay &overlay)
 {
 	std::string error = messages.error();
 
@@ -818,6 +944,15 @@ void show_recording_errors(const MessageLog &messages, const RawPacketLog &raw, 
 		}
 
 		error += raw.error();
+	}
+
+	if (!history.error().empty())
+	{
+		if (!error.empty())
+		{
+			error += '\n';
+		}
+		error += history.error();
 	}
 
 	overlay.showRecordingError(std::move(error));
@@ -1195,10 +1330,11 @@ std::optional<dps::DetectedConnection> discover_connection(dps::PacketSource &so
 
 		if (now >= next_repaint)
 		{
-			if (overlay.consumeReset())
+			if (const auto request = overlay.consumeReset())
 			{
 				previous = {};
 				discovery.clear();
+				overlay.notifyResetComplete(request, true);
 			}
 
 			overlay.update(previous);
@@ -1209,7 +1345,7 @@ std::optional<dps::DetectedConnection> discover_connection(dps::PacketSource &so
 	return std::nullopt;
 }
 
-CaptureResult decode_connection(dps::PacketSource &source, const dps::Connection &endpoint, dps::CaptureMode mode, Clock::time_point start, CaptureSession &session, dps::Overlay &overlay, dps::CombatSummary &previous, MessageLog &messages, RawPacketLog &raw, std::vector<BufferedPacket> buffered = {})
+CaptureResult decode_connection(dps::PacketSource &source, const dps::Connection &endpoint, dps::CaptureMode mode, Clock::time_point start, CaptureSession &session, dps::Overlay &overlay, dps::CombatSummary &previous, MessageLog &messages, RawPacketLog &raw, CombatHistory &history, std::vector<BufferedPacket> buffered = {})
 {
 	auto &decoder = session.decoder;
 	auto &stream = session.stream;
@@ -1313,6 +1449,7 @@ CaptureResult decode_connection(dps::PacketSource &source, const dps::Connection
 						{
 							const bool had_combat = decoder.hasCombat();
 							decoder.onMessage(frame.opcode, frame.body, seconds);
+							history.collect(decoder);
 
 							if (had_combat && !decoder.hasCombat())
 							{
@@ -1326,6 +1463,8 @@ CaptureResult decode_connection(dps::PacketSource &source, const dps::Connection
 								previous = std::move(summary);
 							}
 
+								history.close(decoder, "decode_error");
+							history.new_capture();
 							decoder = {};
 							throw;
 						}
@@ -1365,14 +1504,19 @@ CaptureResult decode_connection(dps::PacketSource &source, const dps::Connection
 
 		if (now >= next_repaint)
 		{
-			show_recording_errors(messages, raw, overlay);
+			show_recording_errors(messages, raw, history, overlay);
 
-			// Manual reset: drop the in-flight combat and the retained snapshot
-			// so the meter clears until the next hit.
-			if (overlay.consumeReset())
+			decoder.archiveIdleCombat(elapsed(start));
+			history.collect(decoder);
+
+			// Archive before clearing the live meter, then notify the history window.
+			if (const auto request = overlay.consumeReset())
 			{
+				const bool saved = history.close(decoder, "manual_reset");
 				decoder.clear();
 				previous = {};
+				overlay.update(previous);
+				overlay.notifyResetComplete(request, saved);
 			}
 
 			// Target cycle: move the displayed target to the next one in the
@@ -1414,6 +1558,7 @@ int run(const Options &options, dps::Overlay &overlay)
 	dps::CombatSummary last_summary;
 	std::optional<CaptureSession> session;
 	const auto start = Clock::now();
+	CombatHistory history;
 	const auto configure_raw_firewall = [&]() {
 		if (!dps::ensureFirewallRule())
 		{
@@ -1441,21 +1586,28 @@ int run(const Options &options, dps::Overlay &overlay)
 	while (!overlay.closed())
 	{
 		// A reset between capture attempts must also clear the suspended combat.
-		if (overlay.consumeReset())
+		if (const auto request = overlay.consumeReset())
 		{
+			bool saved = true;
 			if (session)
 			{
+				saved = history.close(session->decoder, "manual_reset");
 				session->decoder.clear();
 			}
 
 			last_summary = {};
 			overlay.update(last_summary);
+			overlay.notifyResetComplete(request, saved);
 		}
 
 		// Mode switch: rebuild the source with the new backend on this pass.
 		if (const dps::CaptureMode current_mode = overlay.captureMode(); current_mode != active_mode)
 		{
 			active_mode = current_mode;
+			if (session)
+			{
+				history.close(session->decoder, "mode_switch");
+			}
 			session.reset();
 			last_summary = {};
 			overlay.clearError(RAW_NO_TRAFFIC_MESSAGE);
@@ -1479,6 +1631,7 @@ int run(const Options &options, dps::Overlay &overlay)
 				return same_connection(session->row, row);
 			}))
 			{
+				history.close(session->decoder, "disconnected");
 				session.reset();
 			}
 
@@ -1529,6 +1682,7 @@ int run(const Options &options, dps::Overlay &overlay)
 				if (!session && !discover)
 				{
 					session.emplace();
+					history.new_capture();
 					session->row = rows.front();
 				}
 
@@ -1546,7 +1700,7 @@ int run(const Options &options, dps::Overlay &overlay)
 						const auto endpoint = make_endpoint(session->row);
 						source.select(endpoint.local);
 						messages.captureEvent("detected", "Game protocol confirmed: remote TCP port " + std::to_string(endpoint.remote_port) + ", local port " + std::to_string(endpoint.local_port));
-						result = decode_connection(source, endpoint, active_mode, start, *session, overlay, last_summary, messages, raw, std::move(detected->packets));
+						result = decode_connection(source, endpoint, active_mode, start, *session, overlay, last_summary, messages, raw, history, std::move(detected->packets));
 					}
 				} else if (active_mode == dps::CaptureMode::RawSocket)
 				{
@@ -1554,13 +1708,13 @@ int run(const Options &options, dps::Overlay &overlay)
 					enable_raw_capture(socket.value, session->row);
 					RawSocketSource source(socket.value);
 					messages.captureEvent("begin", "raw socket");
-					result = decode_connection(source, make_endpoint(session->row), active_mode, start, *session, overlay, last_summary, messages, raw);
+					result = decode_connection(source, make_endpoint(session->row), active_mode, start, *session, overlay, last_summary, messages, raw, history);
 					disable_capture(socket.value);
 				} else
 				{
 					auto source = dps::openNpcap(make_endpoint(session->row));
 					messages.captureEvent("begin", "npcap");
-					result = decode_connection(*source, make_endpoint(session->row), active_mode, start, *session, overlay, last_summary, messages, raw);
+					result = decode_connection(*source, make_endpoint(session->row), active_mode, start, *session, overlay, last_summary, messages, raw, history);
 				}
 
 				const auto end_reason = result == CaptureResult::DISCONNECTED ? "connection closed" : overlay.closed() ? "overlay closed"
@@ -1612,17 +1766,27 @@ int run(const Options &options, dps::Overlay &overlay)
 
 			if (result == CaptureResult::DISCONNECTED)
 			{
+				history.close(session->decoder, "disconnected");
 				session.reset();
+			} else
+			{
+				session->decoder.archiveIdleCombat(elapsed(start));
+				history.collect(session->decoder);
 			}
 		}
 
-		show_recording_errors(messages, raw, overlay);
+		show_recording_errors(messages, raw, history, overlay);
 		overlay.update(last_summary);
 
 		for (int i = 0; i < 10 && !overlay.closed(); ++i)
 		{
 			Sleep(100);
 		}
+	}
+
+	if (session)
+	{
+		history.close(session->decoder, "closed");
 	}
 
 	return 0;

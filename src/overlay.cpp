@@ -1,5 +1,6 @@
 #include "overlay.h"
 #include "animation.h"
+#include "history_window.h"
 
 #include <objbase.h> // IStream (required before gdiplus.h)
 #include <gdiplus.h>
@@ -105,7 +106,7 @@ constexpr int FIXED_ROW_W = NAME_X + NAME_ICON_W + 2 * COLUMN_GAP + BAR_W + DPS_
 constexpr int DAMAGE_PERCENT_W = 40;	// minimum percentage cell; amounts share the remaining width
 constexpr float BAR_LABEL_INSET = 3.0f; // leave room for each value's outline
 
-// Screenshot and reset sit on the left; DoT, capture mode, lock and close on the right.
+// Screenshot, reset and history sit on the left; DoT, capture mode, lock and close on the right.
 constexpr int BUTTON = 20;
 constexpr float CONTROL_GLYPH_SIZE = 12.0f;
 constexpr float CONTROL_STROKE = 2.0f;
@@ -117,6 +118,7 @@ enum class ControlButton
 {
 	SCREENSHOT,
 	RESET,
+	HISTORY,
 	DOT,
 	MODE,
 	PIN,
@@ -530,6 +532,12 @@ RECT reset_rect()
 	return RECT{left, BUTTON_ROW_TOP, left + BUTTON, BUTTON_ROW_TOP + BUTTON};
 }
 
+RECT history_rect()
+{
+	const int left = reset_rect().right + BUTTON_GAP;
+	return RECT{left, BUTTON_ROW_TOP, left + BUTTON, BUTTON_ROW_TOP + BUTTON};
+}
+
 // The target-cycle button, left of the target name and vertically centred in the
 // name row. Fixed position so its locked-mode popup never needs repositioning.
 RECT cycle_rect()
@@ -831,37 +839,12 @@ void draw_hp_damage_shares(Graphics &g, const RectF &bar, float hp_fraction, con
 	}
 }
 
-// round halfway values up so 2,050 displays as 2.1k
 std::wstring compact_value(std::uint64_t value)
 {
-	if (value < 1000)
-	{
-		return std::to_wstring(value);
-	}
-
-	struct Tier
-	{
-		std::uint64_t divisor;
-		wchar_t suffix;
-	};
-	static constexpr Tier TIERS[] = {
-		{1'000'000'000, L'b'},
-		{1'000'000, L'm'},
-		{1'000, L'k'},
-	};
-
-	for (const Tier &tier : TIERS)
-	{
-		if (value < tier.divisor)
-		{
-			continue;
-		}
-
-		const long long tenths = std::llround(static_cast<double>(value) * 10.0 / static_cast<double>(tier.divisor));
-		return std::to_wstring(tenths / 10) + L'.' + std::to_wstring(tenths % 10) + tier.suffix;
-	}
-
-	return std::to_wstring(value); // unreachable: value >= 1000 always matches a tier
+	if (value < 1000) return std::to_wstring(value);
+	if (value >= 999'995'000) return std::format(L"{:.2f} млрд", value / 1'000'000'000.0);
+	if (value >= 999'995) return std::format(L"{:.2f} млн", value / 1'000'000.0);
+	return std::format(L"{:.2f} тыс", value / 1000.0);
 }
 
 double share_fraction(std::uint64_t damage, std::uint64_t total)
@@ -1219,6 +1202,19 @@ void draw_reset_icon(Graphics &g, int left, int top)
 	outlined_fill(g, [&](const SolidBrush &b) {
 		g.FillPolygon(&b, head, 3);
 	}, color);
+}
+
+void draw_history_icon(Graphics &g, const RECT &bounds)
+{
+	const float cx = static_cast<float>(bounds.left) + BUTTON * 0.5f;
+	const float cy = static_cast<float>(bounds.top) + BUTTON * 0.5f;
+	outlined_stroke([&](const Pen &pen) {
+		g.DrawRectangle(&pen, cx - 5.0f, cy - 6.0f, 10.0f, 12.0f);
+		for (const float y : {-3.0f, 0.0f, 3.0f})
+		{
+			g.DrawLine(&pen, cx - 2.0f, cy + y, cx + 2.0f, cy + y);
+		}
+	}, 1.4f, Color(255, 205, 210, 215));
 }
 
 void draw_lock_icon(Graphics &g, int left, int top, bool locked)
@@ -2421,6 +2417,14 @@ void Overlay::clearError(std::string_view message)
 	if (error_text == message)
 	{
 		error_text.clear();
+	}
+}
+
+void Overlay::notifyResetComplete(unsigned request, bool saved)
+{
+	if (request & FINISH_FROM_HISTORY)
+	{
+		if (const auto hwnd = window.load()) PostMessageW(hwnd, HISTORY_FINISH_COMPLETE, saved, 0);
 	}
 }
 
@@ -3630,6 +3634,7 @@ void Overlay::render_frame()
 		// Screenshot/reset/countdown on the left; capture mode, lock and close on the right.
 		const RECT screenshot = screenshot_rect();
 		const RECT reset = reset_rect();
+		const RECT history = history_rect();
 		const RECT pin = pin_rect(width);
 		const RECT mode_btn = mode_rect(width);
 		const RECT dot = dot_rect(width);
@@ -3653,13 +3658,15 @@ void Overlay::render_frame()
 		draw_button_background(g, dot, ControlButton::DOT, visual, now);
 		draw_button_background(g, close, ControlButton::CLOSE, visual, now);
 
+		draw_button_background(g, history, ControlButton::HISTORY, visual, now);
+		draw_history_icon(g, history);
 		draw_reset_icon(g, rx, ry);
 		draw_screenshot_icon(g, sx, sy);
 
 		// Idle-reset countdown, to the right of the reset button in the top row.
 		if (summary.reset_countdown > 0)
 		{
-			const float countdown_x = static_cast<float>(reset.right + BUTTON_GAP);
+			const float countdown_x = static_cast<float>(history.right + BUTTON_GAP);
 			const int countdown_right = pinned ? dot.left : zoom_rect(width).left;
 			const RectF countdown_layout(countdown_x, BUTTON_ROW_TOP + center_nudge(TEXT_SIZE), static_cast<float>(countdown_right - BUTTON_GAP) - countdown_x, BUTTON);
 			draw_label(std::to_wstring(animated_count(visual.reset_countdown, summary.reset_countdown, now)).c_str(), Color(255, 236, 158, 74), countdown_layout, StringAlignmentNear);
@@ -3722,7 +3729,7 @@ void Overlay::render_frame()
 		header.resize(header_bytes);
 		std::memcpy(header.data(), dst, header.size());
 		std::memset(dst, 0, header.size());
-		const std::array buttons{screenshot_rect(), reset_rect(), dot_rect(width), mode_rect(width), pin_rect(width), close_rect(width)};
+		const std::array buttons{screenshot_rect(), reset_rect(), history_rect(), dot_rect(width), mode_rect(width), pin_rect(width), close_rect(width)};
 
 		for (const RECT &logical_button : buttons)
 		{
@@ -3810,6 +3817,16 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 
 	switch (message)
 	{
+		case HISTORY_FINISH_REQUEST:
+			if (self && hwnd == self->window.load())
+			{
+				self->reset_requested.fetch_or(FINISH_FROM_HISTORY, std::memory_order_relaxed);
+				return TRUE;
+			}
+			return FALSE;
+		case HISTORY_FINISH_COMPLETE:
+			if (self && hwnd == self->window.load()) historyBatchFinished(wparam != 0);
+			return 0;
 		case WM_SYSCOMMAND:
 			if (self && hwnd == self->window.load() && ((wparam & 0xfff0) == SC_SIZE || (wparam & 0xfff0) == SC_MOVE))
 			{
@@ -3894,10 +3911,11 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 			const RECT dot = dot_rect(width);
 			const RECT close = close_rect(width);
 			const RECT reset = reset_rect();
+			const RECT history = history_rect();
 			const RECT screenshot = screenshot_rect();
 			const RECT cycle = cycle_rect();
 
-			if (PtInRect(&pin, pt) || PtInRect(&mode, pt) || PtInRect(&dot, pt) || PtInRect(&close, pt) || PtInRect(&reset, pt) || PtInRect(&screenshot, pt) || PtInRect(&cycle, pt))
+			if (PtInRect(&pin, pt) || PtInRect(&mode, pt) || PtInRect(&dot, pt) || PtInRect(&close, pt) || PtInRect(&reset, pt) || PtInRect(&screenshot, pt) || PtInRect(&history, pt) || PtInRect(&cycle, pt))
 			{
 				return HTCLIENT; // buttons: always clickable, never draggable
 			}
@@ -3979,6 +3997,7 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 			const RECT dot = dot_rect(width);
 			const RECT close = close_rect(width);
 			const RECT reset = reset_rect();
+			const RECT history = history_rect();
 			const RECT screenshot = screenshot_rect();
 			const RECT cycle = cycle_rect();
 
@@ -4008,6 +4027,14 @@ LRESULT CALLBACK Overlay::wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
 				self->animation->press(ControlButton::RESET, animation_seconds());
 				self->request_reset();
 				self->render();
+				return 0;
+			}
+
+			if (PtInRect(&history, pt))
+			{
+				self->animation->press(ControlButton::HISTORY, animation_seconds());
+				self->render();
+				openHistoryWindow(self->window.load());
 				return 0;
 			}
 

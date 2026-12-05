@@ -59,10 +59,12 @@ public:
 	// Recording failures remain visible while combat updates continue.
 	void showRecordingError(std::string message);
 	// consume the pending reset from the window thread
-	bool consumeReset()
+	enum ResetRequest : unsigned { NO_RESET = 0, RESET_METER = 1, FINISH_FROM_HISTORY = 2 };
+	unsigned consumeReset()
 	{
-		return reset_requested.exchange(false, std::memory_order_acq_rel);
+		return reset_requested.exchange(NO_RESET, std::memory_order_acq_rel);
 	}
+	void notifyResetComplete(unsigned request, bool saved);
 	// consume the pending target-cycle from the window thread
 	bool consumeCycle()
 	{
@@ -102,7 +104,7 @@ private:
 	void release_render_resources();
 	void request_reset()
 	{
-		reset_requested.store(true, std::memory_order_relaxed);
+		reset_requested.fetch_or(RESET_METER, std::memory_order_relaxed);
 	}
 	void request_cycle()
 	{
@@ -111,7 +113,7 @@ private:
 	static LRESULT CALLBACK wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
 
 	std::atomic_bool stop_requested{false};
-	std::atomic_bool reset_requested{false};
+	std::atomic<unsigned> reset_requested{NO_RESET};
 	std::atomic_bool cycle_requested{false};
 	std::atomic<CaptureMode> mode{CaptureMode::Npcap};
 	std::atomic<HWND> window{nullptr};

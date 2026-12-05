@@ -16,6 +16,9 @@ constexpr std::size_t MAX_NPC_ENTITIES = 4096;
 constexpr std::size_t MAX_HEALING_CASTERS = 4096;
 constexpr std::size_t MAX_DEFENSE_CASTERS = 4096;
 constexpr std::size_t MAX_Q_CASTS = 16;
+constexpr std::size_t MAX_PARTY_MEMBERS = 4096;
+constexpr std::size_t MAX_PENDING_PARTY_SNAPSHOTS = 128;
+constexpr std::size_t MAX_PENDING_Q_FAILURES = 4096;
 constexpr std::size_t MAX_TIMING_HITS = 1024 * 1024;
 
 double caster_seconds(const CasterStat &stat, double seconds)
@@ -40,14 +43,127 @@ void stop_caster_clock(CasterStat &stat, double seconds)
 
 } // namespace
 
+void Decoder::archiveCombat(const char *reason)
+{
+	if (!started || combat_archived || archived_combat)
+	{
+		return;
+	}
+
+	HistorySnapshot snapshot;
+	std::map<CasterKey, std::vector<double>> hits;
+	const auto identity = [](CasterKey key) {
+		return key.char_id ? CasterKey{0, key.char_id} : key;
+	};
+	const auto add = [](std::uint64_t &total, std::uint64_t amount) {
+		total += std::min(amount, std::numeric_limits<std::uint64_t>::max() - total);
+	};
+	snapshot.first_hit = last_damage_seconds;
+	snapshot.last_hit = last_damage_seconds;
+
+	for (const auto &[id, target] : targets)
+	{
+		for (const auto &[key, stat] : target.casters)
+		{
+			auto &row = snapshot.participants[identity(key)];
+			add(row.damage, stat.damage);
+			add(row.periodic_damage, stat.periodic_damage);
+		}
+
+		for (const auto &event : target.timing)
+		{
+			if (event.kind != TimingKind::STOP)
+			{
+				snapshot.first_hit = std::min(snapshot.first_hit, event.seconds);
+				const auto player = identity(event.caster);
+				hits[player].push_back(event.seconds);
+				if (timeline_complete) snapshot.timeline.push_back({event.seconds, player, event.damage});
+			}
+		}
+	}
+
+	for (const auto &[key, healing] : caster_healing)
+	{
+		if (key.char_id || !npc_entities.contains(key.entity_id))
+		{
+			add(snapshot.participants[identity(key)].healing, healing);
+		}
+	}
+
+	if (timeline_complete)
+	{
+		for (auto event : extra_history_events)
+		{
+			// Healing and Q may arrive after the last outgoing hit but still
+			// belong to this battle, until it is archived/reset.
+			if (event.seconds < snapshot.first_hit ||
+				(!event.player.char_id && npc_entities.contains(event.player.entity_id))) continue;
+			event.player = identity(event.player);
+			if (event.q_failures) snapshot.participants.try_emplace(event.player);
+			snapshot.timeline.push_back(event);
+		}
+	}
+
+	for (auto &[key, row] : snapshot.participants)
+	{
+		if (const auto name = char_to_name.find(key.char_id); name != char_to_name.end())
+		{
+			snapshot.names.emplace(key.char_id, name->second);
+		}
+
+		if (const auto entry = hits.find(key); entry != hits.end())
+		{
+			auto &times = entry->second;
+			std::sort(times.begin(), times.end());
+			for (std::size_t i = 1; i < times.size(); ++i)
+			{
+				row.active_seconds += std::min(times[i] - times[i - 1], STALE_SECONDS);
+			}
+		}
+	}
+
+	if (!snapshot.participants.empty())
+	{
+		archived_combat.emplace(std::move(snapshot), reason);
+	}
+	combat_archived = true;
+}
+
+void Decoder::archiveIdleCombat(double seconds)
+{
+	if (started && seconds - last_damage_seconds >= COMBAT_CLEAR_SECONDS)
+	{
+		archiveCombat("idle");
+	}
+}
+
+std::optional<std::pair<Decoder::HistorySnapshot, const char *>> Decoder::takeArchivedCombat()
+{
+	return std::exchange(archived_combat, std::nullopt);
+}
+
+std::vector<Decoder::PartySnapshot> Decoder::takePartySnapshots()
+{
+	return std::exchange(pending_party_snapshots, {});
+}
+
+std::vector<Decoder::QFailure> Decoder::takeQFailures()
+{
+	return std::exchange(pending_q_failures, {});
+}
+
 void Decoder::reset_combat(double seconds)
 {
+	archiveCombat(seconds - last_damage_seconds >= COMBAT_CLEAR_SECONDS ? "idle" : "target_reset");
+	combat_archived = false;
 	started = true;
 	last_damage_seconds = seconds;
 	targets.clear(); // per-combat: a past target's damage/HP/casters are never needed again
 	timing_hits = 0;
 	current_target_id = 0;
 	caster_healing.clear();
+	extra_history_events.clear();
+	timeline_complete = true;
 	dead_casters.clear();
 	caster_defenses.clear();
 	pinned_target = 0;
@@ -121,6 +237,9 @@ void Decoder::remember_entity(std::uint64_t entity_id, std::uint64_t char_id, do
 		}
 	}
 
+	for (auto &event : extra_history_events)
+		if (event.player == CasterKey{entity_id, 0}) event.player.char_id = char_id;
+
 	// Resolve healing collected before the profile without touching previous owners.
 	auto healing = caster_healing.extract(CasterKey{entity_id, 0});
 
@@ -147,6 +266,23 @@ void Decoder::remember_entity(std::uint64_t entity_id, std::uint64_t char_id, do
 	// binding for that row even when the world reuses its old entity ID.
 	for (auto &[id, target] : targets)
 	{
+		for (auto &[cast_id, cast] : target.q_casts)
+		{
+			if (auto prior = cast.failures.extract(CasterKey{entity_id, 0}); !prior.empty())
+			{
+				prior.value() = {0, char_id};
+				cast.failures.insert(std::move(prior));
+				const auto nickname = char_to_name.find(char_id);
+				for (auto &failure : pending_q_failures)
+				{
+					if (failure.defender == CasterKey{entity_id, 0} && failure.attack_entity_id == id && failure.attack_cast_id == cast_id)
+					{
+						failure.defender.char_id = char_id;
+						if (nickname != char_to_name.end()) failure.name = nickname->second;
+					}
+				}
+			}
+		}
 		for (auto &mark : target.deaths)
 		{
 			if (mark.caster == CasterKey{entity_id, 0})
@@ -302,7 +438,13 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 		return;
 	}
 
-	if (opcode == NAME_TAG || opcode == ROSTER_TAG || opcode == ROSTER_TAG_ALT || opcode == ROSTER_UPDATE_TAG || opcode == ENTITY_PROFILE_TAG)
+	if (opcode == PARTY_LIST_TAG)
+	{
+		observe_party_list(body, seconds);
+		return;
+	}
+
+	if (opcode == NAME_TAG || opcode == ROSTER_TAG || opcode == ROSTER_UPDATE_TAG || opcode == ENTITY_PROFILE_TAG)
 	{
 		std::vector<ProtoField> fields;
 
@@ -498,7 +640,13 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 							stat.q_casts.erase(oldest);
 						}
 
-						stat.q_casts[cast->cast_id] = {cast->skill_id, seconds};
+						auto &tracked = stat.q_casts[cast->cast_id];
+						if (tracked.skill_id && cast->skill_id && tracked.skill_id != cast->skill_id)
+						{
+							tracked.failures.clear();
+						}
+						if (cast->skill_id) tracked.skill_id = cast->skill_id;
+						tracked.started = seconds;
 					}
 				} else
 				{
@@ -678,7 +826,7 @@ void Decoder::apply_damage(std::uint64_t caster_id, std::uint64_t target_id, std
 	// any accepted hit extends the same combat window, including hits on adds
 	const double gap = seconds - last_damage_seconds;
 
-	if (!started || gap >= COMBAT_CLEAR_SECONDS)
+	if (!started || combat_archived || gap >= COMBAT_CLEAR_SECONDS)
 	{
 		reset_combat(seconds);
 	}
@@ -714,7 +862,7 @@ void Decoder::apply_damage(std::uint64_t caster_id, std::uint64_t target_id, std
 	const bool inactive = death != dead_casters.end() && !resumed;
 	const bool target_alive = !target.has_hp || target.hp > 0 || (has_target_hp && target_hp > 1);
 	const bool clock_active = !inactive && target_alive;
-	target.timing.push_back({seconds, key, clock_active ? TimingKind::HIT : TimingKind::INACTIVE_HIT});
+	target.timing.push_back({seconds, key, clock_active ? TimingKind::HIT : TimingKind::INACTIVE_HIT, damage});
 	++timing_hits;
 
 	// The first hit anchors this target's clock even if another target was active.
@@ -810,34 +958,92 @@ void Decoder::apply_heal(std::uint64_t caster_id, std::uint64_t target_id, std::
 
 		entry->second += amount;
 	}
+	if (!combat_archived) record_history_event({seconds, key, 0, amount});
+}
+
+void Decoder::record_history_event(HistoryEvent event)
+{
+	if (!timeline_complete) return;
+	if (extra_history_events.size() >= MAX_TIMING_HITS)
+	{
+		// Preserve totals instead of publishing a silently truncated graph.
+		timeline_complete = false;
+		extra_history_events.clear();
+		return;
+	}
+	extra_history_events.push_back(event);
+}
+
+std::optional<Decoder::PartyMember> Decoder::profile_identity(const std::vector<ProtoField> &fields)
+{
+	const auto *character = findField(fields, 1);
+	const auto *name = findField(fields, 2);
+	if (!character || character->wire != 0 || !character->varint || !name || name->wire != 2 || !plausibleName(name->bytes))
+	{
+		return std::nullopt;
+	}
+
+	// Entity ID is optional: never infer a binding from ID ranges or timing.
+	const auto *entity = findField(fields, 19);
+	return PartyMember{character->varint, std::string(name->bytes.begin(), name->bytes.end()), entity && entity->wire == 0 ? entity->varint : 0};
+}
+
+void Decoder::observe_party_list(std::span<const std::uint8_t> body, double seconds)
+{
+	std::vector<ProtoField> packet, list, wrapper, fields;
+	if (!parseProtobuf(body, packet)) return;
+	const auto *root = findField(packet, 1);
+	if (!root || root->wire != 2 || !parseProtobuf(root->bytes, list)) return;
+
+	// Validate the full repeated path before updating names or emitting a snapshot.
+	// No explicit empty/disband packet shape has been verified.
+	std::map<std::uint64_t, std::pair<PartyMember, std::vector<ProtoField>>> parsed;
+	std::set<std::uint64_t> entity_ids;
+	for (const auto &row : list)
+	{
+		if (row.number != 5) continue;
+		wrapper.clear();
+		if (row.wire != 2 || !parseProtobuf(row.bytes, wrapper)) return;
+		const auto *profile = findField(wrapper, 1);
+		if (!profile || profile->wire != 2 || !parseProtobuf(profile->bytes, fields)) return;
+		auto member = profile_identity(fields);
+		if (!member || parsed.size() >= MAX_PARTY_MEMBERS || parsed.contains(member->char_id)) return;
+		if (member->entity_id && !entity_ids.insert(member->entity_id).second) return;
+		const auto id = member->char_id;
+		parsed.try_emplace(id, std::move(*member), std::exchange(fields, {}));
+	}
+	if (parsed.empty()) return;
+
+	std::vector<PartyMember> roster;
+	roster.reserve(parsed.size());
+	for (const auto &entry : parsed)
+	{
+		const auto &[member, profile_fields] = entry.second;
+		remember_profile(member, profile_fields, seconds);
+		roster.push_back(member);
+	}
+	if (roster != latest_party)
+	{
+		if (pending_party_snapshots.size() >= MAX_PENDING_PARTY_SNAPSHOTS)
+		{
+			throw std::runtime_error("Превышен лимит необработанных снимков группы.");
+		}
+		pending_party_snapshots.push_back({seconds, roster});
+		latest_party = std::move(roster);
+	}
 }
 
 void Decoder::remember_profile(std::span<const std::uint8_t> body, double seconds)
 {
 	std::vector<ProtoField> fields;
+	if (!parseProtobuf(body, fields)) return;
+	if (const auto member = profile_identity(fields)) remember_profile(*member, fields, seconds);
+}
 
-	if (!parseProtobuf(body, fields))
-	{
-		return;
-	}
-
-	const auto *character = findField(fields, 1);
-	const auto *name = findField(fields, 2);
-
-	if (!character || character->wire != 0 || !character->varint || !name || name->wire != 2 || !plausibleName(name->bytes))
-	{
-		return;
-	}
-
-	remember_name(character->varint, std::string(name->bytes.begin(), name->bytes.end()));
-
-	// The roster carries the entity ID explicitly; never infer it from ID ranges or timing.
-	const auto *entity = findField(fields, 19);
-
-	if (entity && entity->wire == 0 && entity->varint)
-	{
-		remember_entity(entity->varint, character->varint, seconds);
-	}
+void Decoder::remember_profile(const PartyMember &member, const std::vector<ProtoField> &fields, double seconds)
+{
+	remember_name(member.char_id, member.name);
+	if (member.entity_id) remember_entity(member.entity_id, member.char_id, seconds);
 
 	// name-only profiles must preserve the previously resolved role
 	const auto *weapon_first = findField(fields, WEAPON_FIRST_FIELD);
@@ -856,7 +1062,7 @@ void Decoder::remember_profile(std::span<const std::uint8_t> body, double second
 
 	if (weapons.first || weapons.second)
 	{
-		char_to_weapons[character->varint] = weapons;
+		char_to_weapons[member.char_id] = weapons;
 	}
 }
 
@@ -891,6 +1097,7 @@ void Decoder::remember_npc(std::uint64_t entity_id, double seconds)
 	}
 
 	npc_entities.insert(entity_id);
+	std::erase_if(extra_history_events, [&](const auto &event) { return event.player == CasterKey{entity_id, 0}; });
 	player_entities.erase(entity_id);
 	dead_casters.erase(CasterKey{entity_id, 0});
 	caster_defenses.erase(CasterKey{entity_id, 0});
@@ -1237,6 +1444,22 @@ void Decoder::observe_defense_result(const DamageEvent &event, double seconds)
 	}
 
 	caster_defenses[key] = {phase, guard_id, linked ? event.defense_skill_id : 0, event.caster_id, event.cast_id, seconds, seconds + DEFENSE_RESULT_SECONDS};
+
+	if (phase != DefensePhase::BROKEN) return;
+	auto &failures = q_cast->second.failures;
+	// Once known, use the stable character instead of a reusable entity ID.
+	const CasterKey identity = key.char_id ? CasterKey{0, key.char_id} : key;
+	if (failures.contains(identity)) return;
+	if (failures.size() >= MAX_DEFENSE_CASTERS || pending_q_failures.size() >= MAX_PENDING_Q_FAILURES)
+	{
+		throw std::runtime_error("Превышен лимит результатов Q.");
+	}
+	const auto nickname = char_to_name.find(key.char_id);
+	pending_q_failures.push_back({seconds, key, nickname != char_to_name.end() ? nickname->second : std::string{},
+		event.skill_id ? event.skill_id : q_cast->second.skill_id, event.caster_id, event.cast_id});
+	failures.insert(identity);
+	if (started && !combat_archived && seconds - last_damage_seconds < COMBAT_CLEAR_SECONDS)
+		record_history_event({seconds, key, 0, 0, 1});
 }
 
 void Decoder::clear()
@@ -1248,6 +1471,8 @@ void Decoder::clear()
 	timing_hits = 0;
 	current_target_id = 0;
 	caster_healing.clear();
+	extra_history_events.clear();
+	timeline_complete = true;
 	dead_casters.clear();
 	caster_defenses.clear();
 	pinned_target = 0;
