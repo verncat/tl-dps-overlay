@@ -56,6 +56,11 @@ if(TL_BUILD_TESTS)
 	target_link_libraries(decoder-party-events PRIVATE decoder)
 	add_test(NAME decoder-party-events COMMAND decoder-party-events)
 
+	add_executable(site-sync-wire-test tests/site_sync_wire.cpp src/site_sync.cpp)
+	target_include_directories(site-sync-wire-test PRIVATE src resources)
+	target_link_libraries(site-sync-wire-test PRIVATE winhttp advapi32 user32)
+	add_test(NAME site-sync-wire COMMAND site-sync-wire-test)
+
 	add_executable(history-window-smoke tests/history_window_smoke.cpp src/overlay.cpp src/history.cpp src/history_window.cpp src/site_sync.cpp resources/resources.rc)
 	target_include_directories(history-window-smoke PRIVATE resources)
 	target_link_libraries(history-window-smoke PRIVATE decoder user32 gdi32 gdiplus ole32 comctl32 comdlg32 advapi32 dwmapi winhttp)

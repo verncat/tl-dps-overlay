@@ -40,10 +40,10 @@ void nested(Bytes &bytes, unsigned field, const Bytes &value)
 	bytes.insert(bytes.end(), value.begin(), value.end());
 }
 
-Bytes roster(std::initializer_list<dps::Decoder::PartyMember> players)
+Bytes roster(std::initializer_list<dps::Decoder::PartyMember> players, std::uint64_t group = 123)
 {
 	Bytes list;
-	scalar(list, 1, 123);
+	scalar(list, 1, group);
 	for (const auto &player : players)
 	{
 		Bytes profile, wrapper;
@@ -58,6 +58,22 @@ Bytes roster(std::initializer_list<dps::Decoder::PartyMember> players)
 	}
 	Bytes packet;
 	nested(packet, 1, list);
+	return packet;
+}
+
+Bytes member_event(std::uint64_t group, std::uint64_t action, const dps::Decoder::PartyMember &member)
+{
+	Bytes packet, update, row, profile;
+	scalar(profile, 1, member.char_id);
+	nested(profile, 2, Bytes(member.name.begin(), member.name.end()));
+	if (member.entity_id) scalar(profile, 19, member.entity_id);
+	nested(row, 1, profile);
+	scalar(row, 11, 4);
+	scalar(row, 12, 2);
+	scalar(update, 1, group);
+	nested(update, 2, row);
+	scalar(update, 3, action);
+	nested(packet, 1, update);
 	return packet;
 }
 
@@ -83,6 +99,44 @@ Bytes guild_roster(std::initializer_list<dps::Decoder::GuildMember> members, boo
 		if (member.weapons.second) scalar(row, 8, 2u * member.weapons.second);
 		nested(packet, 2, row);
 	}
+	return packet;
+}
+
+Bytes raid_roster(std::initializer_list<std::pair<unsigned, std::vector<dps::Decoder::PartyMember>>> groups)
+{
+	Bytes raid, packet;
+	scalar(raid, 1, 200);
+	for (const auto &[slot, members] : groups)
+	{
+		Bytes group;
+		scalar(group, 1, 200 + slot);
+		if (slot != 1) scalar(group, 2, 2 * (slot - 1));
+		for (const auto &member : members)
+		{
+			Bytes profile, wrapper;
+			scalar(profile, 1, member.char_id);
+			nested(profile, 2, Bytes(member.name.begin(), member.name.end()));
+			if (member.entity_id) scalar(profile, 19, member.entity_id);
+			nested(wrapper, 1, profile);
+			nested(group, 3, wrapper);
+		}
+		nested(raid, 2, group);
+	}
+	nested(packet, 4, raid);
+	return packet;
+}
+
+Bytes raid_member_event(std::uint64_t raid, std::uint64_t destination, unsigned action, const dps::Decoder::PartyMember &member)
+{
+	Bytes packet, row, profile;
+	scalar(profile, 1, member.char_id);
+	nested(profile, 2, Bytes(member.name.begin(), member.name.end()));
+	if (member.entity_id) scalar(profile, 19, member.entity_id);
+	nested(row, 1, profile);
+	scalar(packet, 1, raid);
+	nested(packet, 2, row);
+	scalar(packet, 3, destination);
+	scalar(packet, 4, action);
 	return packet;
 }
 
@@ -135,6 +189,65 @@ int main()
 		"Guild activity change did not produce a new full snapshot");
 
 	const dps::Decoder::PartyMember first{101, "Alpha", 16, {2, 3}}, second{102, "Bravo", 0};
+	{
+		dps::Decoder party;
+		party.onMessage(dps::PARTY_MEMBER_EVENT_TAG, member_event(123, 4, second), 1);
+		require(party.takePartySnapshots().empty(), "Delta without an established list created a partial roster");
+		party.onMessage(dps::PARTY_LIST_TAG, roster({first}), 2);
+		require(party.takePartySnapshots().size() == 1, "Solo baseline was not recorded");
+		party.onMessage(dps::PARTY_MEMBER_EVENT_TAG, member_event(456, 4, second), 3);
+		party.onMessage(dps::PARTY_MEMBER_EVENT_TAG, member_event(123, 6, second), 4);
+		party.onMessage(dps::PARTY_MEMBER_EVENT_TAG, member_event(123, 4, {102, "", 18}), 5);
+		party.onMessage(dps::PARTY_MEMBER_EVENT_TAG, member_event(123, 4, {102, "Bravo", 16}), 6);
+		require(party.takePartySnapshots().empty(), "Foreign, unknown or invalid member update modified the roster");
+		party.onMessage(dps::PARTY_MEMBER_EVENT_TAG, member_event(123, 4, second), 7);
+		const auto joined = party.takePartySnapshots();
+		require(joined.size() == 1 && joined[0].seconds == 7 && joined[0].members == std::vector{first, second},
+			"Joining a known solo party did not update membership and timestamp");
+		party.onMessage(dps::PARTY_MEMBER_EVENT_TAG, member_event(123, 4, second), 8);
+		party.onMessage(dps::PARTY_LIST_TAG, roster({first, second}, 456), 9);
+		party.onMessage(dps::PARTY_MEMBER_EVENT_TAG, member_event(123, 4, {103, "Charlie", 32}), 10);
+		const auto rebound = party.takePartySnapshots();
+		require(rebound.size() == 1 && rebound[0].seconds == 9 && rebound[0].group_key == 456 && rebound[0].members == joined[0].members,
+			"A new group with the same members did not establish its own snapshot");
+		party.onMessage(dps::PARTY_LIST_TAG, roster({first}, 456), 11);
+		const auto left = party.takePartySnapshots();
+		require(left.size() == 1 && left[0].seconds == 11 && left[0].members == std::vector{first},
+			"Authoritative full roster did not replace previous membership");
+	}
+	{
+		dps::Decoder raid;
+		const dps::Decoder::PartyMember alpha{201, "Alpha", 16}, bravo{202, "Bravo", 0}, outsider{203, "Charlie", 32};
+		raid.onMessage(dps::RAID_LIST_TAG, raid_roster({{1, {bravo}}, {2, {}}, {3, {alpha}}}), 1);
+		raid.onMessage(dps::PARTY_LIST_TAG, roster({alpha}), 1);
+		const auto full = raid.takeRaidSnapshots();
+		const auto party = raid.takePartySnapshots();
+		require(full.size() == 1 && full[0].seconds == 1 && full[0].members == std::vector<dps::Decoder::RaidMember>{{bravo, 1}, {alpha, 3}} &&
+			party.size() == 1 && party[0].members == std::vector{alpha}, "Raid confused with local party or ignored empty subgroup slots");
+		raid.onMessage(dps::RAID_LIST_TAG, raid_roster({{3, {alpha}}, {1, {bravo}}}), 2);
+		raid.onMessage(dps::RAID_LIST_TAG, raid_roster({{1, {bravo}}, {2, {bravo}}}), 3);
+		raid.onMessage(dps::RAID_LIST_TAG, raid_roster({{1, {bravo}}, {1, {outsider}}}), 4);
+		require(raid.takeRaidSnapshots().empty(), "Reordered, duplicate or invalid raid list produced another snapshot");
+		const std::vector<dps::Decoder::PartyMember> six{
+			bravo, {204, "Delta", 0}, {205, "Echo", 0}, {206, "Foxtrot", 0},
+			{207, "Golf", 0}, {208, "Hotel", 0}};
+		raid.onMessage(dps::RAID_LIST_TAG, raid_roster({{1, six}, {2, {alpha, outsider}}}), 5);
+		const auto original = raid.takeRaidSnapshots();
+		require(original.size() == 1 && original[0].members.size() == 8 && original[0].members[5].subgroup == 1 &&
+			original[0].members[6].subgroup == 2, "Valid 6+2 raid was not recorded");
+		// Observed event points at an already full subgroup. It is not a full swap.
+		raid.onMessage(0x1f3b, raid_member_event(200, 201, 6, alpha), 6);
+		auto seven = six;
+		seven.push_back(alpha);
+		raid.onMessage(dps::RAID_LIST_TAG, raid_roster({{1, seven}, {2, {outsider}}}), 7);
+		require(raid.takeRaidSnapshots().empty(), "An incomplete event or an invalid 7+1 list changed the roster");
+		auto swapped = six;
+		swapped[0] = alpha;
+		raid.onMessage(dps::RAID_LIST_TAG, raid_roster({{1, swapped}, {2, {bravo, outsider}}}), 8);
+		const auto revised = raid.takeRaidSnapshots();
+		require(revised.size() == 1 && revised[0].seconds == 8 && revised[0].members.front().player == alpha &&
+			revised[0].members[6].player == bravo, "Valid swap in the next full list was not recorded");
+	}
 	decoder.onMessage(dps::PARTY_LIST_TAG, roster({second, first}), 1);
 	decoder.onMessage(dps::PARTY_LIST_TAG, roster({{101, "Alpha", 16, {3, 2}}, second}), 2);
 	decoder.onMessage(dps::PARTY_LIST_TAG, roster({first, first}), 3);

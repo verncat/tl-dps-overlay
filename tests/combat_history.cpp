@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <future>
 #include <stdexcept>
 
 namespace
@@ -119,7 +120,22 @@ int main(int argc, char **argv)
 	check(!offline.online && offline.contribution == 0 && offline.activity_points == 0 && offline.last_activity_ms == 1700000000101);
 	check(guild[1].members.front().activity_points == 455);
 	check(online.first_weapon == 9 && online.second_weapon == 6 && !offline.first_weapon && !offline.second_weapon);
+	check(!rosters[0].is_raid && rosters[0].members[0].subgroup == 0);
 	check(rosters[0].members[0].first_weapon == 4 && rosters[0].members[0].second_weapon == 7);
+
+	// The same character and timestamp can be written to party and raid rows.
+	// Subgroups, including an unknown one, belong only to their raid snapshot.
+	nickname_store.saveLogs({
+		{0, 1700000000500, {{"char:101", "Пижон", "16"}}},
+		{0, 1700000000500, {{"char:101", "Пижон", "16", 4, 7, 1}, {"char:102", "Bravo", "17", 0, 0, 4}, {"char:103", "Charlie", ""}}, true},
+		{0, 1700000000450, {{"char:101", "Пижон", "16", 4, 7, 2}}, true}}, {});
+	const auto mixed_rosters = dps::readRosterHistory(path);
+	check(mixed_rosters.size() == 4 && mixed_rosters[0].is_raid && !mixed_rosters[1].is_raid && mixed_rosters[2].is_raid && !mixed_rosters[3].is_raid);
+	check(mixed_rosters[0].recorded_at == mixed_rosters[1].recorded_at && mixed_rosters[0].id > mixed_rosters[1].id);
+	check(mixed_rosters[0].members.size() == 3 && mixed_rosters[1].members.size() == 1 && mixed_rosters[2].members.size() == 1);
+	check(mixed_rosters[0].members[0].first_weapon == 4 && mixed_rosters[0].members[0].subgroup == 1 &&
+		mixed_rosters[0].members[1].subgroup == 4 && mixed_rosters[0].members[2].subgroup == 0 && mixed_rosters[2].members[0].subgroup == 2 &&
+		mixed_rosters[1].members[0].subgroup == 0);
 	check(failures[1].first_weapon == 3 && failures[1].second_weapon == 8);
 	const auto history = dps::readHistory(path);
 	check(history.size() == 2 && history[0].combat.participants[0].first_weapon == 2 && history[0].combat.participants[0].second_weapon == 3);
@@ -144,4 +160,46 @@ int main(int argc, char **argv)
 	}
 	check(rejected && dps::readHistory(path).size() == stored_battles.size() && dps::readQFailures(path).size() == linked.size());
 
+	// Existing rows can be staged lazily. IDs are local, ordered independently
+	// of time, and can overlap across datasets without reusing site UUIDs.
+	check(failures[0].id > failures[1].id && failures[1].id > 0 && linked.back().id > failures[0].id);
+	constexpr std::string_view guild_scope = "5:acct1guild-a";
+	constexpr std::string_view personal_scope = "5:acct1personal";
+	const auto guild_upload = nickname_store.prepareSiteUpload("guild", guild[0].id, R"({"recorded_at_ms":1700100000000,"members":[]})", guild_scope);
+	const auto q_upload = nickname_store.prepareSiteUpload("q_failures", failures[0].id, R"({"name":null})", personal_scope);
+	check(guild_upload.id != q_upload.id);
+	for (const auto &uuid : {guild_upload.id, q_upload.id})
+	{
+		check(uuid.size() == 36 && uuid[14] == '4' && std::string_view("89ab").find(uuid[19]) != std::string_view::npos);
+		for (std::size_t i = 0; i < uuid.size(); ++i)
+			check(i == 8 || i == 13 || i == 18 || i == 23 ? uuid[i] == '-' : std::string_view("0123456789abcdef").find(uuid[i]) != std::string_view::npos);
+	}
+	{
+		dps::HistoryStore reopened(path);
+		const auto guild_retry = reopened.prepareSiteUpload("guild", guild[0].id, {}, guild_scope);
+		const auto q_retry = reopened.prepareSiteUpload("q_failures", failures[0].id, R"({"name":"исправлен"})", personal_scope);
+		check(guild_retry.id == guild_upload.id && guild_retry.data == guild_upload.data);
+		check(q_retry.id == q_upload.id && q_retry.data == q_upload.data && q_retry.data == R"({"name":null})");
+	}
+	const auto rejects = [&](std::string_view dataset, std::int64_t id, const std::string &data, std::string_view scope) {
+		try { nickname_store.prepareSiteUpload(dataset, id, data, scope); }
+		catch (const std::runtime_error &) { return true; }
+		catch (const std::invalid_argument &) { return true; }
+		return false;
+	};
+	check(rejects("guild", guild[0].id, "{}", "5:acct1guild-b"));
+	check(rejects("q_failures", failures[0].id, "{}", "5:acct2personal"));
+	check(rejects("q_failures", linked.back().id + 1, "{}", personal_scope));
+	check(rejects("guild", 0, "{}", guild_scope) && rejects("battles", 1, "{}", personal_scope));
+	check(rejects("guild", guild[1].id, {}, guild_scope) && rejects("guild", guild[1].id, "{}", {}));
+
+	// Two concurrent SQLite connections must agree on one UUID and one frozen
+	// payload, regardless of which writer wins the first stage transaction.
+	auto first_stage = std::async(std::launch::async, [&] {
+		dps::HistoryStore writer(path);
+		return writer.prepareSiteUpload("guild", guild[1].id, R"({"members":[]})", guild_scope);
+	});
+	const auto second_stage = nickname_store.prepareSiteUpload("guild", guild[1].id, R"({"recorded_at_ms":1700090000000,"members":[]})", guild_scope);
+	const auto other = first_stage.get();
+	check(second_stage.id == other.id && second_stage.data == other.data && second_stage.id != guild_upload.id);
 }

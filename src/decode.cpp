@@ -18,6 +18,7 @@ constexpr std::size_t MAX_DEFENSE_CASTERS = 4096;
 constexpr std::size_t MAX_Q_CASTS = 16;
 constexpr std::size_t MAX_PARTY_MEMBERS = 4096;
 constexpr std::size_t MAX_PENDING_PARTY_SNAPSHOTS = 128;
+constexpr std::size_t MAX_PENDING_RAID_SNAPSHOTS = 128;
 constexpr std::size_t MAX_GUILD_MEMBERS = 4096;
 constexpr std::size_t MAX_PENDING_GUILD_SNAPSHOTS = 128;
 constexpr std::size_t MAX_PENDING_Q_FAILURES = 4096;
@@ -177,6 +178,11 @@ std::optional<std::pair<Decoder::HistorySnapshot, const char *>> Decoder::takeAr
 std::vector<Decoder::PartySnapshot> Decoder::takePartySnapshots()
 {
 	return std::exchange(pending_party_snapshots, {});
+}
+
+std::vector<Decoder::RaidSnapshot> Decoder::takeRaidSnapshots()
+{
+	return std::exchange(pending_raid_snapshots, {});
 }
 
 std::vector<Decoder::GuildSnapshot> Decoder::takeGuildSnapshots()
@@ -494,9 +500,21 @@ void Decoder::onMessage(std::uint16_t opcode, std::span<const std::uint8_t> body
 		return;
 	}
 
+	if (opcode == RAID_LIST_TAG)
+	{
+		observe_raid_list(body, seconds);
+		return;
+	}
+
 	if (opcode == PARTY_LIST_TAG)
 	{
 		observe_party_list(body, seconds);
+		return;
+	}
+
+	if (opcode == PARTY_MEMBER_EVENT_TAG)
+	{
+		observe_party_member_event(body, seconds);
 		return;
 	}
 
@@ -1079,15 +1097,115 @@ void Decoder::observe_party_list(std::span<const std::uint8_t> body, double seco
 		remember_profile(member, seconds);
 		roster.push_back(std::move(member));
 	}
-	if (roster != latest_party)
+	const auto *group = findField(list, 1);
+	const auto key = group && group->wire == 0 ? group->varint : 0;
+	publish_party(key, std::move(roster), seconds);
+}
+
+void Decoder::observe_party_member_event(std::span<const std::uint8_t> body, double seconds)
+{
+	if (!latest_party_key || latest_party.empty()) return;
+	std::vector<ProtoField> packet, update, row, fields;
+	if (!parseProtobuf(body, packet)) return;
+	const auto *root = findField(packet, 1);
+	if (!root || root->wire != 2 || !parseProtobuf(root->bytes, update)) return;
+	const auto *group = findField(update, 1);
+	const auto *operation = findField(update, 3);
+	const auto *member = findField(update, 2);
+	// In the captured party change, each operation 4 was a member of the
+	// next full list for this exact group. Other operations (notably 6 in
+	// raid traffic) do not establish an addition or removal.
+	if (!group || group->wire != 0 || group->varint != latest_party_key ||
+		!operation || operation->wire != 0 || operation->varint != 4 ||
+		!member || member->wire != 2 || !parseProtobuf(member->bytes, row)) return;
+	const auto *profile = findField(row, 1);
+	if (!profile || profile->wire != 2 || !parseProtobuf(profile->bytes, fields)) return;
+	auto added = profile_identity(fields);
+	if (!added || latest_party.size() >= MAX_PARTY_MEMBERS) return;
+	const auto pos = std::lower_bound(latest_party.begin(), latest_party.end(), added->char_id,
+		[](const PartyMember &entry, std::uint64_t id) { return entry.char_id < id; });
+	if ((pos != latest_party.end() && pos->char_id == added->char_id) ||
+		(added->entity_id && std::any_of(latest_party.begin(), latest_party.end(), [&](const PartyMember &entry) {
+			return entry.entity_id == added->entity_id;
+		}))) return;
+	auto roster = latest_party;
+	roster.insert(roster.begin() + (pos - latest_party.begin()), *added);
+	remember_profile(*added, seconds);
+	publish_party(latest_party_key, std::move(roster), seconds);
+}
+
+void Decoder::publish_party(std::uint64_t key, std::vector<PartyMember> roster, double seconds)
+{
+	if (key != latest_party_key || roster != latest_party)
 	{
 		if (pending_party_snapshots.size() >= MAX_PENDING_PARTY_SNAPSHOTS)
 		{
 			throw std::runtime_error("Превышен лимит необработанных снимков группы.");
 		}
-		pending_party_snapshots.push_back({seconds, roster});
+		pending_party_snapshots.push_back({seconds, roster, key});
 		latest_party = std::move(roster);
+		latest_party_key = key;
 	}
+}
+
+void Decoder::observe_raid_list(std::span<const std::uint8_t> body, double seconds)
+{
+	std::vector<ProtoField> packet, raid, subgroup, row, fields;
+	if (!parseProtobuf(body, packet)) return;
+	const auto *root = findField(packet, 4);
+	if (!root || root->wire != 2 || !parseProtobuf(root->bytes, raid)) return;
+	const auto *key = findField(raid, 1);
+	if (!key || key->wire != 0 || !key->varint) return;
+
+	std::set<std::uint32_t> slots;
+	std::set<std::uint64_t> subgroup_keys;
+	std::set<std::uint64_t> characters;
+	std::vector<RaidMember> roster;
+	for (const auto &group : raid)
+	{
+		if (group.number != 2) continue;
+		subgroup.clear();
+		if (group.wire != 2 || !parseProtobuf(group.bytes, subgroup)) return;
+		// Captured slots 1..8 use ZigZag-encoded zero-based indices: the
+		// default field is omitted for slot 1, then 2, 4, ..., 14.
+		const auto *index = findField(subgroup, 2);
+		if (index && (index->wire != 0 || (index->varint & 1) || index->varint / 2 >= MAX_RAID_SUBGROUPS)) return;
+		const auto slot = static_cast<std::uint32_t>(index ? index->varint / 2 + 1 : 1);
+		if (!slots.insert(slot).second) return;
+		if (const auto *group_key = findField(subgroup, 1); group_key &&
+			(group_key->wire != 0 || !group_key->varint || !subgroup_keys.insert(group_key->varint).second)) return;
+		std::size_t member_count = 0;
+		for (const auto &entry : subgroup)
+		{
+			if (entry.number != 3) continue;
+			row.clear();
+			fields.clear();
+			if (entry.wire != 2 || ++member_count > MAX_RAID_SUBGROUP_MEMBERS || !parseProtobuf(entry.bytes, row)) return;
+			const auto *profile = findField(row, 1);
+			if (!profile || profile->wire != 2 || !parseProtobuf(profile->bytes, fields)) return;
+			auto member = profile_identity(fields);
+			if (!member || !characters.insert(member->char_id).second) return;
+			roster.push_back({std::move(*member), slot});
+		}
+	}
+	// Empty subgroups are valid. No empty/disband raid format is verified.
+	if (roster.empty()) return;
+	publish_raid(key->varint, std::move(roster), seconds);
+}
+
+void Decoder::publish_raid(std::uint64_t key, std::vector<RaidMember> roster, double seconds)
+{
+	std::sort(roster.begin(), roster.end(), [](const RaidMember &a, const RaidMember &b) {
+		return a.subgroup != b.subgroup ? a.subgroup < b.subgroup : a.player.char_id < b.player.char_id;
+	});
+	if (key == latest_raid_key && roster == latest_raid) return;
+	if (pending_raid_snapshots.size() >= MAX_PENDING_RAID_SNAPSHOTS)
+		throw std::runtime_error("Превышен лимит необработанных снимков рейда.");
+	// Only the authoritative local party/profile streams set live combat entity
+	// bindings; an off-screen raid member can be in a different instance.
+	pending_raid_snapshots.push_back({seconds, roster, key});
+	latest_raid = std::move(roster);
+	latest_raid_key = key;
 }
 
 void Decoder::observe_guild_list(std::span<const std::uint8_t> body, double seconds)

@@ -11,6 +11,7 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <climits>
 #include <cwchar>
@@ -18,12 +19,14 @@
 #include <filesystem>
 #include <limits>
 #include <map>
+#include <optional>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <tuple>
+#include <thread>
 #include <variant>
 #include <vector>
 
@@ -44,6 +47,8 @@ constexpr int GRAPH_LEGEND = 121;
 constexpr int TAB_GUILD = 122, GUILD_SNAPSHOTS = 123, GUILD_MEMBERS = 124, EXPORT_GUILD = 125, SITE_SETTINGS = 127;
 constexpr int GUILD_SEARCH = 128, GUILD_ONLINE = 129, GUILD_SUMMARY = 130, PLAYER_SEARCH = 131;
 constexpr int Q_SCOPE = 132, Q_COMBAT = 133, Q_FROM_COMBAT = 134;
+constexpr int SEND_GUILD = 135, SEND_Q = 136;
+constexpr UINT_PTR SITE_UPLOAD_TIMER = 410;
 constexpr UINT GUILD_CSV_FULL = 1, GUILD_CSV_SITE = 2;
 thread_local HWND history_window = nullptr;
 thread_local bool finish_pending = false;
@@ -349,7 +354,8 @@ constexpr Column PLAYER_COLUMNS[] = {
 constexpr Column SNAPSHOT_COLUMNS[] = {{L"№", 72, LVCFMT_RIGHT}, {L"Дата (местное время)", 205}, {L"Участников", 105, LVCFMT_RIGHT}};
 constexpr Column GUILD_MEMBERS_COLUMNS[] = {{L"Ник", 142}, {L"Вклад", 77, LVCFMT_RIGHT}, {L"Активность", 99, LVCFMT_RIGHT},
 	{L"Статус", 80}, {L"Последняя активность", 170}, {L"Класс (оружие)", 132}};
-constexpr Column ROSTER_COLUMNS[] = {{L"Участник", 200}, {L"ID персонажа", 145}, {L"Боевой ID", 145}, {L"Класс (оружие)", 132}};
+constexpr Column ROSTER_SNAPSHOTS_COLUMNS[] = {{L"№", 72, LVCFMT_RIGHT}, {L"Дата (местное время)", 205}, {L"Участников", 105, LVCFMT_RIGHT}, {L"Состав", 98}};
+constexpr Column ROSTER_COLUMNS[] = {{L"Участник", 150}, {L"ID персонажа", 110}, {L"Боевой ID", 90}, {L"Оружие", 95}, {L"Подгруппа", 95, LVCFMT_RIGHT}, {L"Изменение", 145}};
 constexpr Column Q_PLAYER_COLUMNS[] = {{L"Участник", 185}, {L"Неудачных Q", 115, LVCFMT_RIGHT}, {L"Последнее событие", 180}, {L"ID", 225}, {L"Класс (оружие)", 132}};
 constexpr Column Q_EVENT_COLUMNS[] = {{L"Дата (местное время)", 190}, {L"Навык атаки", 100}, {L"ID атакующего", 125}, {L"ID атаки", 130}, {L"Класс (оружие)", 132}};
 constexpr Column GRAPH_LEGEND_COLUMNS[] = {{L"Игрок", 240}, {L"Итог", 106, LVCFMT_RIGHT}};
@@ -692,7 +698,7 @@ public:
 		EnableWindow(export_one, FALSE);
 		EnableWindow(export_all, FALSE);
 		combat_tab = button(L"Бои", TAB_COMBATS);
-		roster_tab = button(L"Состав пати", TAB_ROSTER);
+		roster_tab = button(L"Пати / рейд", TAB_ROSTER);
 		q_tab = button(L"Неудачные Q", TAB_Q);
 		graph_tab = button(L"Графики", TAB_GRAPH);
 		guild_tab = button(L"Гильдия", TAB_GUILD);
@@ -700,11 +706,13 @@ public:
 		ShowWindow(site_settings, SW_SHOWNA);
 		reload_button = button(L"Обновить журнал", RELOAD);
 		roster_export = button(L"Состав в CSV…", EXPORT_ROSTER);
-		roster_title = section(L"Снимки состава");
+		roster_title = section(L"Снимки пати и рейда");
 		roster_members_title = section(L"Участники снимка");
-		snapshots = table(SNAPSHOTS, SNAPSHOT_COLUMNS);
+		snapshots = table(SNAPSHOTS, ROSTER_SNAPSHOTS_COLUMNS);
 		roster_members = table(ROSTER_MEMBERS, ROSTER_COLUMNS);
 		guild_export = button(L"Экспорт ▾", EXPORT_GUILD);
+		send_guild = button(L"Отправить снимок…", SEND_GUILD);
+		EnableWindow(send_guild, FALSE);
 		guild_summary = child(L"STATIC", L"", SS_NOPREFIX | SS_ENDELLIPSIS, GUILD_SUMMARY);
 		if (heading_font) SendMessageW(guild_summary, WM_SETFONT, reinterpret_cast<WPARAM>(heading_font), FALSE);
 		guild_snapshots = table(GUILD_SNAPSHOTS, SNAPSHOT_COLUMNS);
@@ -725,6 +733,8 @@ public:
 		q_events_title = section(L"События выбранного игрока");
 		q_players = table(Q_PLAYERS, Q_PLAYER_COLUMNS);
 		q_events = table(Q_EVENTS, Q_EVENT_COLUMNS);
+		send_q = button(L"Отправить событие…", SEND_Q);
+		EnableWindow(send_q, FALSE);
 		graph_player = combo(GRAPH_PLAYER, L"Игрок");
 		graph_metric = combo(GRAPH_METRIC, L"Показатель");
 		graph_combat = combo(GRAPH_COMBAT, L"Выбранный бой");
@@ -815,6 +825,7 @@ public:
 		move(status, x, status_y, available, scale(20));
 		move(reload_button, x, scale(59), scale(156), scale(36));
 		move(roster_export, x + scale(168), scale(59), scale(154), scale(36));
+		move(send_guild, x + scale(168), scale(59), scale(175), scale(36));
 		move(guild_export, x + available - scale(132), scale(59), scale(132), scale(36));
 		const int log_y = scale(106);
 		const int log_h = (std::max)(0, (status_y - log_y - scale(15)) * 2 / 5);
@@ -826,8 +837,9 @@ public:
 		move(q_combat, x + scale(321), scale(64), available - scale(321), scale(280));
 		move(q_players_title, x, log_y, available, scale(21));
 		move(q_players, x, log_y + scale(24), available, log_h - scale(24));
-		move(q_events_title, x, log_y + log_h + scale(10), available, scale(21));
-		move(q_events, x, log_y + log_h + scale(34), available, status_y - log_y - log_h - scale(39));
+		move(q_events_title, x, log_y + log_h + scale(13), available - scale(181), scale(22));
+		move(send_q, x + available - scale(174), log_y + log_h + scale(5), scale(174), scale(30));
+		move(q_events, x, log_y + log_h + scale(39), available, status_y - log_y - log_h - scale(44));
 		move(guild_summary, x, log_y, available, scale(24));
 		const int snapshots_y = log_y + scale(29);
 		const int snapshots_h = std::clamp((status_y - snapshots_y) / 4, scale(62), scale(122));
@@ -886,9 +898,9 @@ public:
 		InvalidateRect(hwnd, nullptr, TRUE);
 		visible(page == Page::Roster || page == Page::Q || page == Page::Guild, {reload_button});
 		visible(page == Page::Roster, {roster_export, roster_title, snapshots, roster_members_title, roster_members});
-		visible(page == Page::Q, {q_scope, q_combat, q_players_title, q_players, q_events_title, q_events});
+		visible(page == Page::Q, {q_scope, q_combat, q_players_title, q_players, q_events_title, q_events, send_q});
 		visible(page == Page::Graph, {graph_combat, graph_player, graph_metric, graph_plot, graph_legend, graph_detail});
-		visible(page == Page::Guild, {guild_export, guild_summary, guild_snapshots, guild_members, guild_search, guild_search_label, guild_online});
+		visible(page == Page::Guild, {guild_export, send_guild, guild_summary, guild_snapshots, guild_members, guild_search, guild_search_label, guild_online});
 		for (const HWND tab : {combat_tab, roster_tab, q_tab, graph_tab, guild_tab}) InvalidateRect(tab, nullptr, FALSE);
 		if (load) refresh();
 	}
@@ -946,15 +958,52 @@ public:
 		{
 			clear_rows(roster_members);
 			const int index = selected_identity(snapshots);
-			if (index < 0 || static_cast<std::size_t>(index) >= roster.size()) return;
+			const bool has_selection = index >= 0 && static_cast<std::size_t>(index) < roster.size();
+			EnableWindow(roster_export, has_selection);
+			const auto *current = has_selection ? &roster[index] : nullptr;
+			SetWindowTextW(roster_members_title, L"Участники снимка");
+			if (!current) return;
+			const auto previous = std::find_if(roster.cbegin() + index + 1, roster.cend(), [&](const auto &candidate) {
+				return !current->group_key.empty() && candidate.is_raid == current->is_raid && candidate.group_key == current->group_key;
+			});
+			const bool compare = previous != roster.cend();
 			int row = 0;
-			for (const auto &member : roster[index].members)
-			{
+			const auto add_member = [&](const HistoryRosterMember &member, const std::wstring &change) {
 				const auto name = player_name(member.name, member.participant_id);
 				const auto weapons = historyWeaponPair(member.first_weapon, member.second_weapon);
-				add_row(roster_members, row++, {name, wide(member.participant_id), member.entity_id.empty() ? L"—" : wide(member.entity_id), weapons},
-					{name, sort_id(member.participant_id), sort_id(member.entity_id), weapons}, {member.first_weapon, member.second_weapon});
+				add_row(roster_members, row++, {name, wide(member.participant_id), member.entity_id.empty() ? L"—" : wide(member.entity_id), weapons,
+					member.subgroup ? std::to_wstring(member.subgroup) : L"—", change},
+					{name, sort_id(member.participant_id), sort_id(member.entity_id), weapons, static_cast<std::uint64_t>(member.subgroup), change},
+					{member.first_weapon, member.second_weapon});
+			};
+			const auto find_member = [](const auto &members, const auto &id) {
+				return std::find_if(members.begin(), members.end(), [&](const auto &member) { return member.participant_id == id; });
+			};
+			bool changed = false;
+			for (const auto &member : current->members)
+			{
+				std::wstring change;
+				if (compare)
+				{
+					const auto old = find_member(previous->members, member.participant_id);
+					if (old == previous->members.end()) change = L"Добавился";
+					else if (old->subgroup && member.subgroup && old->subgroup != member.subgroup)
+						change = std::to_wstring(old->subgroup) + L" → " + std::to_wstring(member.subgroup);
+				}
+				changed |= !change.empty();
+				add_member(member, change);
 			}
+			if (compare)
+			{
+				for (const auto &member : previous->members)
+					if (find_member(current->members, member.participant_id) == current->members.end())
+					{
+						changed = true;
+						add_member(member, L"Исчез из состава");
+					}
+				SetWindowTextW(roster_members_title, changed ? L"Участники и изменения состава" : L"Участники снимка — состав не изменился");
+			}
+			else SetWindowTextW(roster_members_title, current->group_key.empty() ? L"Участники снимка — ключ группы неизвестен" : L"Участники снимка — нет предыдущего снимка группы");
 			apply_sort(roster_members);
 		}
 		else if (id == GUILD_SNAPSHOTS)
@@ -962,6 +1011,7 @@ public:
 			const int keep = selected_identity(guild_members);
 			clear_rows(guild_members);
 			const auto *selected = selected_guild();
+			update_upload_buttons();
 			for (const HWND control : {guild_export, guild_search, guild_online}) EnableWindow(control, selected != nullptr);
 			if (!selected)
 			{
@@ -995,18 +1045,22 @@ public:
 		else if (id == Q_PLAYERS)
 		{
 			clear_rows(q_events);
+			q_event_offsets.clear();
 			const int index = selected_identity(q_players);
-			if (index < 0 || static_cast<std::size_t>(index) >= q_groups.size()) return;
-			int row = 0;
+			if (index < 0 || static_cast<std::size_t>(index) >= q_groups.size()) { update_upload_buttons(); return; }
 			const auto label = [](std::uint64_t id) { return id ? std::to_wstring(id) : std::wstring(L"—"); };
 			for (const auto offset : q_groups[index].events)
 			{
 				const auto &event = failures[offset];
 				const auto weapons = historyWeaponPair(event.first_weapon, event.second_weapon);
-				add_row(q_events, row++, {q_time(event.occurred_at), label(event.attack_skill_id), label(event.attack_entity_id), label(event.attack_cast_id), weapons},
+				if (q_event_offsets.size() >= INT_MAX) break;
+				const int row = static_cast<int>(q_event_offsets.size());
+				q_event_offsets.push_back(offset);
+				add_row(q_events, row, {q_time(event.occurred_at), label(event.attack_skill_id), label(event.attack_entity_id), label(event.attack_cast_id), weapons},
 					{event.occurred_at, event.attack_skill_id, event.attack_entity_id, event.attack_cast_id, weapons}, {event.first_weapon, event.second_weapon});
 			}
 			apply_sort(q_events);
+			update_upload_buttons();
 		}
 	}
 
@@ -1144,39 +1198,177 @@ public:
 
 	void export_roster()
 	{
-		if (finish_pending || exporting || roster.empty()) return;
+		if (finish_pending || exporting) return;
+		const int index = selected_identity(snapshots);
+		if (index < 0 || static_cast<std::size_t>(index) >= roster.size()) return;
+		const auto &snapshot = roster[index];
 		struct Guard { bool &active; ~Guard() { active = false; } } guard{exporting};
 		exporting = true;
 		try
 		{
-			const auto destination = csv_destination(hwnd, L"party-roster.csv", L"Выгрузить журнал состава");
+			const auto destination = csv_destination(hwnd, L"group-roster.csv", L"Выгрузить выбранный состав");
 			if (destination.empty()) return;
 			check_export_path(destination);
 			ExportFile file(destination);
-			file.write("\xef\xbb\xbf" "snapshot_id;recorded_at_utc;participant_id;name;entity_id;weapon_class\r\n");
-			for (const auto &snapshot : roster)
-			{
-				std::string prefix;
-				add_csv_cell(prefix, std::to_string(snapshot.id));
-				add_csv_cell(prefix, utc_text(snapshot.recorded_at));
-				const auto write_member = [&](std::string_view id, std::string_view name, std::string_view entity, std::string_view weapons) {
-					auto line = prefix;
-					add_csv_cell(line, id, true);
-					add_csv_cell(line, name, true);
-					add_csv_cell(line, entity, true);
-					add_csv_cell(line, weapons);
-					file.write(line + "\r\n");
-				};
-				if (snapshot.members.empty()) write_member({}, {}, {}, {});
-				for (const auto &member : snapshot.members)
-					write_member(member.participant_id, member.name, member.entity_id, historyWeaponPairUtf8(member.first_weapon, member.second_weapon));
-			}
+			file.write("\xef\xbb\xbf" "snapshot_id;recorded_at_utc;participant_id;name;entity_id;weapon_class;scope;subgroup\r\n");
+			std::string prefix;
+			add_csv_cell(prefix, std::to_string(snapshot.id));
+			add_csv_cell(prefix, utc_text(snapshot.recorded_at));
+			const auto write_member = [&](std::string_view id, std::string_view name, std::string_view entity, std::string_view weapons, std::uint32_t subgroup) {
+				auto line = prefix;
+				add_csv_cell(line, id, true);
+				add_csv_cell(line, name, true);
+				add_csv_cell(line, entity, true);
+				add_csv_cell(line, weapons);
+				add_csv_cell(line, snapshot.is_raid ? "raid" : "party");
+				add_csv_cell(line, subgroup ? std::to_string(subgroup) : std::string{});
+				file.write(line + "\r\n");
+			};
+			if (snapshot.members.empty()) write_member({}, {}, {}, {}, 0);
+			for (const auto &member : snapshot.members)
+				write_member(member.participant_id, member.name, member.entity_id, historyWeaponPairUtf8(member.first_weapon, member.second_weapon), member.subgroup);
 			file.commit(destination);
 			set_status(L"CSV состава сохранён: " + destination.wstring());
 		} catch (const std::exception &error)
 		{
 			show_error(hwnd, L"Не удалось сохранить CSV состава.", error);
 		}
+	}
+
+	const HistoryQFailure *selected_upload_q() const
+	{
+		const int row = selected_identity(q_events);
+		if (row < 0 || static_cast<std::size_t>(row) >= q_event_offsets.size()) return nullptr;
+		const auto offset = q_event_offsets[row];
+		if (offset >= failures.size()) return nullptr;
+		const auto &event = failures[offset];
+		const std::string_view id = event.participant_id;
+		if (event.id <= 0 || !id.starts_with("char:") || id.size() <= 5 || id[5] == '0') return nullptr;
+		std::uint64_t character = 0;
+		const auto [end, error] = std::from_chars(id.data() + 5, id.data() + id.size(), character);
+		return error == std::errc{} && end == id.data() + id.size() && character ? &event : nullptr;
+	}
+
+	void update_upload_buttons()
+	{
+		const bool ready = !upload && !upload_confirming;
+		EnableWindow(send_guild, ready && selected_guild());
+		EnableWindow(send_q, ready && selected_upload_q());
+		EnableWindow(site_settings, ready);
+		if (!ready) return;
+		if (page == Page::Q && selected_identity(q_events) >= 0 && !selected_upload_q())
+			set_status(L"На сайт можно отправить только событие со стабильным ID персонажа (char:…).");
+	}
+
+	void start_site_upload(bool is_guild)
+	{
+		if (upload || upload_confirming || page != (is_guild ? Page::Guild : Page::Q)) return;
+		auto request = std::make_shared<Upload>();
+		if (is_guild)
+		{
+			const auto *row = selected_guild();
+			if (!row) return;
+			request->guild = *row;
+		}
+		else
+		{
+			const auto *row = selected_upload_q();
+			if (!row) return;
+			request->q = *row;
+		}
+		launch_upload(request, [](Upload &job) { job.context.emplace(getSiteSyncContext()); });
+		set_status(L"Проверяю доступ к Shangri La…");
+	}
+
+	void poll_site_upload()
+	{
+		if (!upload || !upload->done.load(std::memory_order_acquire)) return;
+		KillTimer(hwnd, SITE_UPLOAD_TIMER);
+		auto job = std::exchange(upload, {});
+		if (!job->error.empty())
+		{
+			update_upload_buttons();
+			set_status(L"Отправка на сайт не завершена.");
+			MessageBoxW(hwnd, wide(job->error).c_str(), L"Shangri La · Ошибка", MB_ICONWARNING | MB_OK);
+			return;
+		}
+		if (!job->space.empty())
+		{
+			update_upload_buttons();
+			set_status(job->result);
+			MessageBoxW(hwnd, job->result.c_str(), L"Shangri La · Результат", MB_ICONINFORMATION | MB_OK);
+			return;
+		}
+		const bool is_guild = job->guild.has_value();
+		std::vector<const SiteSyncSpace *> spaces;
+		for (const auto &space : job->context->spaces)
+			if (is_guild ? space.write_guild && space.id != "personal" : space.write_q && space.id == "personal") spaces.push_back(&space);
+		if (spaces.empty())
+		{
+			update_upload_buttons();
+			set_status(L"Ключ не даёт прав на отправку выбранного типа данных.");
+			MessageBoxW(hwnd, L"Проверьте права ключа в личном кабинете Shangri La.", L"Нет доступа к отправке", MB_ICONWARNING | MB_OK);
+			return;
+		}
+		upload_confirming = true;
+		const SiteSyncSpace *destination = spaces.front();
+		if (spaces.size() > 1)
+		{
+			destination = nullptr;
+			const auto menu = CreatePopupMenu();
+			if (menu)
+			{
+				for (std::size_t i = 0; i < spaces.size(); ++i)
+				{
+					std::wstring title = wide(spaces[i]->label);
+					for (std::size_t pos = 0; (pos = title.find(L'&', pos)) != std::wstring::npos; pos += 2) title.insert(pos, 1, L'&');
+					title += L"  (" + wide(spaces[i]->id) + L")";
+					AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(i + 1), title.c_str());
+				}
+				RECT anchor{};
+				GetWindowRect(send_guild, &anchor);
+				const auto choice = static_cast<std::size_t>(TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY,
+					anchor.left, anchor.bottom, hwnd, nullptr));
+				DestroyMenu(menu);
+				if (choice > 0 && choice <= spaces.size()) destination = spaces[choice - 1];
+			}
+		}
+		bool confirmed = false;
+		if (destination)
+		{
+			const auto upload_summary = is_guild ? L"Снимок гильдии: " + local_time(job->guild->recorded_at) + L"\nУчастников: " + amount(job->guild->members.size()) :
+				L"Событие Q: " + local_time(job->q->occurred_at) + L"\n" + player_name(job->q->name, job->q->participant_id) + L" (" + wide(job->q->participant_id) + L")";
+			const auto question = upload_summary + L"\n\nПолучатель: shangri-la.puvus.org / " + wide(destination->label) +
+				L"\nАккаунт: " + wide(job->context->account_id) + L"\n\nОтправить эту запись?";
+			confirmed = MessageBoxW(hwnd, question.c_str(), L"Shangri La · Подтверждение", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) == IDYES;
+		}
+		upload_confirming = false;
+		if (!confirmed)
+		{
+			update_upload_buttons();
+			set_status(L"Отправка отменена.");
+			return;
+		}
+		job->space = destination->id;
+		launch_upload(job, [](Upload &task) {
+			const bool guild = task.guild.has_value();
+			const std::string dataset = guild ? "guild" : "q_failures";
+			const auto &account = task.context->account_id;
+			const auto scope = std::to_string(account.size()) + ":" + account + ":" + task.space;
+			HistorySiteUpload frozen;
+			{
+				HistoryStore db;
+				frozen = db.prepareSiteUpload(dataset, guild ? task.guild->id : task.q->id,
+					guild ? siteSyncGuildData(*task.guild) : siteSyncQData(*task.q), scope);
+			}
+			const auto replies = pushSiteSync(*task.context, task.space, {{frozen.id, dataset, frozen.data}});
+			if (replies.size() != 1) throw std::runtime_error("Сайт не подтвердил операцию. Повторите отправку той же записи.");
+			const auto &reply = replies.front();
+			if (reply.status == "applied") task.result = L"Отправлено: сайт сохранил запись.";
+			else if (reply.status == "unchanged") task.result = L"Без изменений: эта запись уже есть на сайте. Дубликат не создан.";
+			else throw std::runtime_error("Сайт не принял запись (" + reply.status + (reply.code.empty() ? "" : ": " + reply.code) + ").");
+		});
+		set_status(L"Отправляю выбранную запись на Shangri La…");
 	}
 
 	void export_guild_menu()
@@ -1652,6 +1844,7 @@ private:
 	HWND combat_tab = nullptr, roster_tab = nullptr, q_tab = nullptr, graph_tab = nullptr, guild_tab = nullptr, site_settings = nullptr;
 	std::map<HWND, TableSort> table_sorts;
 	HWND guild_snapshots = nullptr, guild_members = nullptr, guild_export = nullptr, guild_summary = nullptr;
+	HWND send_guild = nullptr, send_q = nullptr;
 	HWND guild_search = nullptr, guild_search_label = nullptr, guild_online = nullptr;
 	HWND player_search = nullptr, player_search_label = nullptr, player_count = nullptr;
 	HIMAGELIST row_spacing = nullptr;
@@ -1673,6 +1866,37 @@ private:
 	std::int64_t q_combat_id = 0;
 	std::vector<HistoryQFailure> failures;
 	std::vector<QGroup> q_groups;
+	std::vector<std::size_t> q_event_offsets;
+	struct Upload
+	{
+		std::optional<HistoryGuildSnapshot> guild;
+		std::optional<HistoryQFailure> q;
+		std::optional<SiteSyncContext> context;
+		std::string space, error;
+		std::wstring result;
+		std::atomic_bool done{false};
+	};
+	std::shared_ptr<Upload> upload;
+	bool upload_confirming = false;
+
+	template<class Work>
+	void launch_upload(const std::shared_ptr<Upload> &job, Work work)
+	{
+		if (!SetTimer(hwnd, SITE_UPLOAD_TIMER, 100, nullptr)) throw std::runtime_error("Не удалось запустить ожидание ответа сайта.");
+		job->done.store(false, std::memory_order_relaxed);
+		try
+		{
+			std::thread([job, work] {
+				try { work(*job); }
+				catch (const std::exception &error) { job->error = error.what(); }
+				catch (...) { job->error = "Неизвестная ошибка отправки."; }
+				job->done.store(true, std::memory_order_release);
+			}).detach();
+		}
+		catch (...) { KillTimer(hwnd, SITE_UPLOAD_TIMER); update_upload_buttons(); throw; }
+		upload = job;
+		update_upload_buttons();
+	}
 	std::vector<std::string> graph_ids;
 	std::vector<std::wstring> graph_names;
 	HWND graph_legend = nullptr;
@@ -1756,7 +1980,7 @@ private:
 		const bool has_weapons = id == PARTICIPANTS || id == ROSTER_MEMBERS || id == GUILD_MEMBERS || id == Q_PLAYERS || id == Q_EVENTS;
 		if (has_weapons)
 		{
-			table_sorts[list].weapon_column = static_cast<int>(N) - 1;
+			table_sorts[list].weapon_column = id == ROSTER_MEMBERS ? 3 : static_cast<int>(N) - 1;
 			SetWindowSubclass(list, weapon_pointer, 5, reinterpret_cast<DWORD_PTR>(hwnd));
 		}
 		if (row_spacing) ListView_SetImageList(list, row_spacing, LVSIL_SMALL);
@@ -1863,7 +2087,8 @@ private:
 			if (page == Page::Roster)
 			{
 				const int previous = selected_identity(snapshots);
-				const auto keep = previous >= 0 && static_cast<std::size_t>(previous) < roster.size() ? roster[previous].id : 0;
+				// Follow the newest snapshot unless the user is browsing an older one.
+				const auto keep = previous > 0 && static_cast<std::size_t>(previous) < roster.size() ? roster[previous].id : 0;
 				roster = readRosterHistory();
 				std::sort(roster.begin(), roster.end(), [](const auto &a, const auto &b) {
 					return a.recorded_at != b.recorded_at ? a.recorded_at > b.recorded_at : a.id > b.id;
@@ -1874,15 +2099,14 @@ private:
 				for (std::size_t i = 0; i < roster.size() && i < INT_MAX; ++i)
 				{
 					const auto &snapshot = roster[i];
-					add_row(snapshots, static_cast<int>(i), {std::to_wstring(snapshot.id), local_time(snapshot.recorded_at), amount(snapshot.members.size())},
-						{snapshot.id, snapshot.recorded_at, static_cast<std::uint64_t>(snapshot.members.size())});
+					add_row(snapshots, static_cast<int>(i), {std::to_wstring(snapshot.id), local_time(snapshot.recorded_at), amount(snapshot.members.size()), snapshot.is_raid ? L"Рейд" : L"Пати"},
+						{snapshot.id, snapshot.recorded_at, static_cast<std::uint64_t>(snapshot.members.size()), std::wstring(snapshot.is_raid ? L"Рейд" : L"Пати")});
 					if (snapshot.id == keep) select = static_cast<int>(i);
 				}
 				apply_sort(snapshots);
 				select_row(snapshots, select);
 				rebuilding = false;
 				select_extra(SNAPSHOTS);
-				EnableWindow(roster_export, !roster.empty());
 				set_status(roster.empty() ? L"Пока нет сохранённых снимков состава." : L"Снимков состава: " + amount(roster.size()));
 			} else if (page == Page::Guild)
 			{
@@ -2311,17 +2535,21 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
 					return notify->idFrom == GRAPH_LEGEND ? window->draw_legend(draw) : window->draw_weapons(draw);
 				}
 				if (notify && notify->code == LVN_ITEMCHANGED &&
-					(notify->idFrom == COMBATS || notify->idFrom == SNAPSHOTS || notify->idFrom == GUILD_SNAPSHOTS || notify->idFrom == Q_PLAYERS || notify->idFrom == GRAPH_LEGEND))
+					(notify->idFrom == COMBATS || notify->idFrom == SNAPSHOTS || notify->idFrom == GUILD_SNAPSHOTS || notify->idFrom == Q_PLAYERS || notify->idFrom == Q_EVENTS || notify->idFrom == GRAPH_LEGEND))
 				{
 					const auto *item = reinterpret_cast<const NMLISTVIEW *>(lparam);
 					if ((item->uChanged & LVIF_STATE) && ((item->uOldState ^ item->uNewState) & LVIS_SELECTED))
 					{
 						if (notify->idFrom == COMBATS) window->on_selection();
 						else if (notify->idFrom == GRAPH_LEGEND) window->highlight_legend();
+						else if (notify->idFrom == Q_EVENTS) window->update_upload_buttons();
 						else window->select_extra(notify->idFrom);
 					}
 				}
 			}
+			break;
+		case WM_TIMER:
+			if (window && wparam == SITE_UPLOAD_TIMER) { window->poll_site_upload(); return 0; }
 			break;
 		case RELOAD_HISTORY:
 			if (window && !finish_pending) window->refresh();
@@ -2368,7 +2596,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
 				case PLAYER_SEARCH:
 					if (HIWORD(wparam) == EN_CHANGE) window->on_selection(true);
 					return 0;
-				case SITE_SETTINGS: openSiteSyncSettings(hwnd); return 0;
+				case SEND_GUILD: window->start_site_upload(true); return 0;
+				case SEND_Q: window->start_site_upload(false); return 0;
+				case SITE_SETTINGS:
+					if (IsWindowEnabled(GetDlgItem(hwnd, SITE_SETTINGS))) openSiteSyncSettings(hwnd);
+					return 0;
 				case GRAPH_PLAYER:
 				case GRAPH_METRIC:
 				case GRAPH_COMBAT:

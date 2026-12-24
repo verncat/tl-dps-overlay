@@ -922,14 +922,32 @@ private:
 	void collect_logs(dps::Decoder &decoder)
 	{
 		const auto timestamp = [&](double seconds) { return epoch_ms + static_cast<std::int64_t>(seconds * 1000.0); };
-		for (const auto &snapshot : decoder.takePartySnapshots())
-		{
-			if (pending_rosters.size() >= 256) break;
-			dps::HistoryRosterSnapshot row{0, timestamp(snapshot.seconds), {}};
-			for (const auto &player : snapshot.members)
-				row.members.push_back({"char:" + std::to_string(player.char_id), player.name,
-					player.entity_id ? std::to_string(player.entity_id) : std::string{}, player.weapons.first, player.weapons.second});
+		const auto queue_roster = [&](dps::HistoryRosterSnapshot row) {
+			// With a prolonged write failure, retain the newest snapshots of *each*
+			// kind. A raid burst must not displace unrelated party snapshots.
+			const auto same_kind = [&](const auto &other) { return other.is_raid == row.is_raid; };
+			if (std::count_if(pending_rosters.begin(), pending_rosters.end(), same_kind) >= 256)
+				pending_rosters.erase(std::find_if(pending_rosters.begin(), pending_rosters.end(), same_kind));
 			pending_rosters.push_back(std::move(row));
+		};
+		const auto history_member = [](auto &player, std::uint32_t subgroup) -> dps::HistoryRosterMember {
+			return {"char:" + std::to_string(player.char_id), std::move(player.name),
+				player.entity_id ? std::to_string(player.entity_id) : std::string{}, player.weapons.first, player.weapons.second, subgroup};
+		};
+		for (auto &snapshot : decoder.takePartySnapshots())
+		{
+			dps::HistoryRosterSnapshot row{0, timestamp(snapshot.seconds), {}};
+			if (snapshot.group_key) row.group_key = std::to_string(snapshot.group_key);
+			row.members.reserve(snapshot.members.size());
+			for (auto &player : snapshot.members) row.members.push_back(history_member(player, 0));
+			queue_roster(std::move(row));
+		}
+		for (auto &snapshot : decoder.takeRaidSnapshots())
+		{
+			dps::HistoryRosterSnapshot row{0, timestamp(snapshot.seconds), {}, true, std::to_string(snapshot.group_key)};
+			row.members.reserve(snapshot.members.size());
+			for (auto &member : snapshot.members) row.members.push_back(history_member(member.player, member.subgroup));
+			queue_roster(std::move(row));
 		}
 		for (const auto &failure : decoder.takeQFailures()) queue_failure(failure);
 		for (auto &snapshot : decoder.takeGuildSnapshots())
@@ -957,7 +975,7 @@ private:
 			log_error.clear();
 		} catch (const std::exception &error)
 		{
-			log_error = std::string("Не удалось записать журнал группы, гильдии или Q: ") + error.what();
+			log_error = std::string("Не удалось записать журнал группы, рейда, гильдии или Q: ") + error.what();
 			OutputDebugStringA(log_error.c_str());
 			retry_logs_after = Clock::now() + std::chrono::seconds(2);
 		}

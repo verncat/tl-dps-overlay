@@ -32,6 +32,7 @@ inline constexpr std::uint16_t LOGIN_ENTITY_TAG = 0x6f78;
 // generic profile can describe other players, even in a mid-session capture
 inline constexpr std::uint16_t NAME_TAG = 0x7870;
 inline constexpr std::uint16_t ROSTER_TAG = 0x787f;
+inline constexpr std::uint16_t PARTY_MEMBER_EVENT_TAG = 0x787c; // group-keyed member event, not a full list
 inline constexpr std::uint16_t PARTY_LIST_TAG = 0x787d; // repeated profiles at 1 -> 5 -> 1
 inline constexpr std::uint16_t GUILD_LIST_TAG = 0x7422; // repeated roster rows in root field 2
 inline constexpr std::uint16_t ROSTER_UPDATE_TAG = 0x787e;
@@ -39,8 +40,12 @@ inline constexpr std::uint16_t ROSTER_UPDATE_TAG = 0x787e;
 // secondary source of combat IDs from visible effects
 inline constexpr std::uint16_t VISIBLE_TAG = 0x6f79;
 
-// raid presence covers characters outside the local party roster
+// Raid presence covers nearby characters; only RAID_LIST_TAG is a complete roster.
 inline constexpr std::uint16_t ENTITY_PROFILE_TAG = 0x1f70;
+inline constexpr std::uint16_t RAID_LIST_TAG = 0x1f7c; // 4 -> repeated subgroup 2 -> repeated member 3 -> profile 1
+// 0x1f3b is not sufficient to determine a new subgroup composition.
+inline constexpr std::size_t MAX_RAID_SUBGROUPS = 8;
+inline constexpr std::size_t MAX_RAID_SUBGROUP_MEMBERS = 6;
 
 // internal monster name by combat entity ID
 inline constexpr std::uint16_t ENTITY_NAME_TAG = 0x446f;

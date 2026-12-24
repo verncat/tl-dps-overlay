@@ -323,10 +323,46 @@ void exercise(const std::filesystem::path &settings, bool locked, int initial_co
 	check(cell(members, 0, 1) == L"char:2", "Party character IDs were sorted lexically, not numerically");
 	SendMessageW(history, WM_COMMAND, MAKEWPARAM(110, BN_CLICKED), 0);
 	check(selected_cell(snapshots, 0) == selected_party && cell(members, 0, 1) == L"char:2", "Party refresh lost selection or sort order");
+	if (locked)
+	{
+		dps::HistoryStore store;
+		store.saveLogs({{0, 1700000200000, {{"char:16", "Пижон", "16"}}}}, {});
+		SendMessageW(history, WM_COMMAND, MAKEWPARAM(110, BN_CLICKED), 0);
+		const auto solo = selected_cell(snapshots, 0);
+		check(solo != selected_party && ListView_GetItemCount(members) == 1, "Refresh did not follow the latest solo snapshot");
+		store.saveLogs({{0, 1700000300000, {{"char:16", "Пижон", "16"}, {"char:2", "Второй", ""}}}}, {});
+		SendMessageW(history, WM_COMMAND, MAKEWPARAM(110, BN_CLICKED), 0);
+		check(selected_cell(snapshots, 0) != solo && ListView_GetItemCount(members) == 2, "Refresh kept showing solo after a new group snapshot");
+		for (int row = 0; row < ListView_GetItemCount(snapshots); ++row)
+			if (cell(snapshots, row, 0) == solo) ListView_SetItemState(snapshots, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+		SendMessageW(history, WM_COMMAND, MAKEWPARAM(110, BN_CLICKED), 0);
+		check(selected_cell(snapshots, 0) == solo && ListView_GetItemCount(members) == 1, "Refresh lost a manually selected older snapshot");
+		store.saveLogs({{0, 1700000400000, {{"char:16", "Пижон", "16", 0, 0, 2}, {"char:2", "Второй", "", 0, 0, 1}}, true, "18446744073709551615"}}, {});
+		SendMessageW(history, WM_COMMAND, MAKEWPARAM(110, BN_CLICKED), 0);
+		for (int row = 0; row < ListView_GetItemCount(snapshots); ++row)
+			if (cell(snapshots, row, 3) == L"Рейд") ListView_SetItemState(snapshots, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+		check(selected_cell(snapshots, 3) == L"Рейд" && ListView_GetItemCount(members) == 2 &&
+			cell(members, 0, 4) == L"1" && cell(members, 1, 4) == L"2", "Raid scope or subgroup labels were not displayed");
+		store.saveLogs({
+			{0, 1700000500000, {{"char:9", "Другой рейд", "", 0, 0, 1}}, true, "7"},
+			{0, 1700000600000, {{"char:16", "Пижон", "99", 0, 0, 5}, {"char:3", "Третий", "", 0, 0, 1}}, true, "18446744073709551615"}}, {});
+		SendMessageW(history, WM_COMMAND, MAKEWPARAM(110, BN_CLICKED), 0);
+		check(ListView_GetItemCount(members) == 3 && cell(members, 0, 5) == L"Исчез из состава" &&
+			cell(members, 1, 5) == L"Добавился" && cell(members, 2, 5) == L"2 → 5",
+			"Raid diff did not match characters against the previous snapshot of the same raid");
+	}
 	exercise_guild(history, initial_combats);
+	check(IsWindowVisible(GetDlgItem(history, 135)) && IsWindowEnabled(GetDlgItem(history, 135)),
+		"Guild upload is not available for a selected snapshot");
 	SendMessageW(GetDlgItem(history, 108), BM_CLICK, 0, 0);
 	const HWND q_players = GetDlgItem(history, 114), q_events = GetDlgItem(history, 115);
 	const HWND q_scope = GetDlgItem(history, 132), q_combat = GetDlgItem(history, 133);
+	const HWND send_q = GetDlgItem(history, 136);
+	check(IsWindowVisible(send_q) && !IsWindowEnabled(send_q), "Q must not upload without a selected event");
+	ListView_SetItemState(q_events, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+	check(IsWindowEnabled(send_q), "Q with a stable character ID cannot be selected for uploading");
+	ListView_SetItemState(q_events, -1, 0, LVIS_SELECTED);
+	check(!IsWindowEnabled(send_q), "Q upload remained enabled after deselecting the event");
 	const auto choose_q = [&](HWND combo, int row) {
 		SendMessageW(combo, CB_SETCURSEL, row, 0);
 		SendMessageW(history, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(combo), CBN_SELCHANGE), reinterpret_cast<LPARAM>(combo));

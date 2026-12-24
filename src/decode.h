@@ -182,6 +182,19 @@ public:
 	{
 		double seconds = 0.0;
 		std::vector<PartyMember> members; // canonical order by char_id
+		std::uint64_t group_key = 0;
+	};
+	struct RaidMember
+	{
+		PartyMember player;
+		std::uint32_t subgroup = 0; // 1-based raid subgroup slot
+		bool operator==(const RaidMember &) const = default;
+	};
+	struct RaidSnapshot
+	{
+		double seconds = 0.0;
+		std::vector<RaidMember> members; // canonical order by subgroup, then char_id
+		std::uint64_t group_key = 0;
 	};
 	struct GuildMember
 	{
@@ -201,6 +214,7 @@ public:
 	};
 	// Standalone logs survive clear(); associated Q are emitted only with the archive.
 	std::vector<PartySnapshot> takePartySnapshots();
+	std::vector<RaidSnapshot> takeRaidSnapshots();
 	std::vector<GuildSnapshot> takeGuildSnapshots();
 	std::vector<QFailure> takeQFailures();
 	bool hasCombat() const
@@ -232,6 +246,10 @@ private:
 	void remember_profile(std::span<const std::uint8_t> body, double seconds);
 	void remember_profile(const PartyMember &member, double seconds);
 	void observe_party_list(std::span<const std::uint8_t> body, double seconds);
+	void observe_party_member_event(std::span<const std::uint8_t> body, double seconds);
+	void publish_party(std::uint64_t key, std::vector<PartyMember> roster, double seconds);
+	void observe_raid_list(std::span<const std::uint8_t> body, double seconds);
+	void publish_raid(std::uint64_t key, std::vector<RaidMember> roster, double seconds);
 	void observe_guild_list(std::span<const std::uint8_t> body, double seconds);
 	void remember_entity_name(std::span<const std::uint8_t> body, double seconds);
 	void remember_visible(std::span<const std::uint8_t> body, double seconds);
@@ -288,8 +306,12 @@ private:
 		double until = 0.0;
 	};
 	std::map<CasterKey, DefenseState> caster_defenses;
+	std::uint64_t latest_party_key = 0;
 	std::vector<PartyMember> latest_party;
 	std::vector<PartySnapshot> pending_party_snapshots;
+	std::uint64_t latest_raid_key = 0;
+	std::vector<RaidMember> latest_raid;
+	std::vector<RaidSnapshot> pending_raid_snapshots;
 	std::vector<GuildMember> latest_guild;
 	std::vector<GuildSnapshot> pending_guild_snapshots;
 	std::vector<QFailure> pending_q_failures;

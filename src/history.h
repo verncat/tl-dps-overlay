@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace dps
@@ -48,6 +49,7 @@ struct HistoryRosterMember
 	std::string name;
 	std::string entity_id;
 	std::uint8_t first_weapon = 0, second_weapon = 0;
+	std::uint32_t subgroup = 0; // 0 if not applicable or unknown
 };
 
 struct HistoryRosterSnapshot
@@ -55,6 +57,8 @@ struct HistoryRosterSnapshot
 	std::int64_t id = 0;
 	std::int64_t recorded_at = 0;
 	std::vector<HistoryRosterMember> members;
+	bool is_raid = false;
+	std::string group_key; // Decimal uint64; empty for unknown or legacy snapshots.
 };
 
 struct HistoryQFailure
@@ -67,6 +71,7 @@ struct HistoryQFailure
 	std::uint64_t attack_cast_id = 0;
 	std::uint8_t first_weapon = 0, second_weapon = 0;
 	std::int64_t battle_id = 0; // 0 for standalone and legacy Q rows
+	std::int64_t id = 0; // Local persistence key, not sent over the API.
 };
 
 struct HistoryGuildMember
@@ -94,6 +99,12 @@ std::vector<HistoryTimelineEvent> readCombatTimeline(std::int64_t combat_id, con
 std::vector<HistoryRosterSnapshot> readRosterHistory(const std::filesystem::path &path = historyPath());
 std::vector<HistoryQFailure> readQFailures(const std::filesystem::path &path = historyPath());
 
+struct HistorySiteUpload
+{
+	std::string id;
+	std::string data;
+};
+
 class HistoryStore
 {
 public:
@@ -108,6 +119,11 @@ public:
 		const std::vector<HistoryQFailure> &failures = {});
 	void saveGuild(const std::vector<HistoryGuildSnapshot> &snapshots);
 	void saveLogs(const std::vector<HistoryRosterSnapshot> &snapshots, const std::vector<HistoryQFailure> &failures);
+
+	// Stage caller-validated canonical JSON for an existing guild or Q row.
+	// Retries return the same UUID and data. A different scope (opaque account +
+	// space, never a token) is rejected; empty payload is OK only for a retry.
+	HistorySiteUpload prepareSiteUpload(std::string_view dataset, std::int64_t local_id, std::string payload, std::string_view scope);
 
 private:
 	struct Impl;
